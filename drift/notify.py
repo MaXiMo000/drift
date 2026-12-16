@@ -1,16 +1,20 @@
 """One webhook POST when a check does not pass.
 
-The payload carries `text` (what Slack and Mattermost read) and `content`
-(what Discord reads) with the same summary, plus the structured results
-for anything else. The URL comes from an environment variable named on the
-command line: a webhook URL is a credential, and argv is not a place for
-one.
+The payload is a summary, never the report: `text` (what Slack and
+Mattermost read) and `content` (what Discord reads) carry the same lines,
+plus the overall `status` and the ids of failed declared devices. A
+capture of a shared network holds every bystander's traffic, and none of
+that leaves the machine. The URL comes from an environment variable named
+on the command line: a webhook URL is a credential, and argv is not a
+place for one.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from .check import FAIL, PASS, UNVERIFIED, overall
@@ -43,21 +47,44 @@ def summary(results: list[dict]) -> str:
     return line[:1900]  # Discord's content limit is 2000
 
 
+def url_allowed(url: str) -> bool:
+    """https to any host; plain http only to this machine, so nothing
+    crosses the network unencrypted. The host is parsed, not prefix-matched:
+    `http://localhost.evil.example` is not localhost."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+    except ValueError:  # e.g. an unclosed [IPv6] bracket
+        return False
+    if not host:
+        return False
+    if parts.scheme == "https":
+        return True
+    if parts.scheme != "http":
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def send(results: list[dict], env_var: str, opener=urllib.request.urlopen) -> None:
     url = os.environ.get(env_var)
     if not url:
         raise NotifyError(f"${env_var} is not set")
-    if not url.startswith("https://") and not url.startswith(("http://localhost", "http://127.0.0.1")):
-        raise NotifyError(f"${env_var} must be an https:// URL")
+    if not url_allowed(url):
+        raise NotifyError(f"${env_var} must be an https:// URL (plain http:// only to localhost)")
     text = summary(results)
-    body = {"text": text, "content": text,
-            "failed": [r["device_id"] for r in results if r["status"] == FAIL], "results": results}
+    body = {"text": text, "content": text, "status": overall(results),
+            "failed": [r["device_id"] for r in results if r["status"] == FAIL]}
     request = urllib.request.Request(url, data=json.dumps(body).encode(),  # noqa: S310 - scheme checked above
                                      headers={"Content-Type": "application/json"}, method="POST")
     try:
         with opener(request, timeout=30) as response:
             response.read()
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         # The URL itself is never in the message.
         raise NotifyError(f"the webhook in ${env_var} did not accept it: "
                           f"{getattr(exc, 'code', '') or type(exc).__name__}") from None

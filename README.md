@@ -163,13 +163,17 @@ JSON, gzipped or not, rotated files included. Checked against real Zeek
 set): 171 devices, about 3,000 DNS names and 1,700 TLS server names, and
 the tab-separated and JSON logs of that traffic give identical results.
 
-**Alerts.** `--notify VAR` posts the result to the Slack or Discord
+**Alerts.** `--notify VAR` posts a summary to the Slack or Discord
 webhook URL held in the environment variable `VAR` whenever the run does
 not pass: a device failed, or something is unverified, so a capture that
-silently stopped still reaches you (`--notify-on always` for every run). The URL is read from the
-environment, never the command line, because it is a credential. Run it
-from cron or a systemd timer after each capture rotation and a new
-destination reaches you as a message.
+silently stopped still reaches you (`--notify-on always` for every run).
+The summary names each failed declared device and up to three of its
+unexpected destinations, and only counts the rest; it never carries the
+full report (see Privacy). The URL is read from the environment, never
+the command line, because it is a credential, and must be `https://` (or
+plain `http://` to the same machine). Run it from cron or a systemd timer
+after each capture rotation and a new destination reaches you as a
+message.
 
 ## How domains are actually extracted
 
@@ -214,10 +218,15 @@ answered never shows up as a device.
 
 ## Privacy
 
-Everything stays on the machine `drift` runs on. It makes no network
-calls of its own -- it reads the `.pcap` file from disk, streamed, and the
-report goes to stdout or a `--json` file you name; nothing is uploaded
-or phoned home anywhere.
+drift makes no network calls unless you pass `--notify`. It reads the
+capture or the Zeek logs from disk (or the interface, for `watch`), and
+the report goes to stdout; nothing is uploaded or phoned home.
+
+With `--notify`, one summary goes to the webhook you named: the overall
+result, the ids of the declared devices that failed with up to three
+unexpected destinations each, and how many devices could not be checked.
+Never the full report, and never a single domain of a device that has
+no claims: a bystander's traffic stays on the machine.
 
 The thing to actually be careful of is upstream of drift, not in it: a
 `.pcap` captured on a shared network (a router's mirror port, a home
@@ -277,6 +286,9 @@ python tests/test_signals.py   # SNI, direct IPs, MAC ids, allowed_ips, MUD, lea
 python tests/test_claims.py    # claims.yaml validation
 python tests/test_check.py     # pass/fail/unverified classification
 python tests/test_cli.py       # the real CLI entry point, against the real fixture
+python tests/test_zeek.py      # Zeek logs, both formats
+python tests/test_notify.py    # webhook alerts: summary only, URL checks
+python tests/test_watch.py     # drift watch, replayed through a stand-in for sniff()
 ```
 
 `test_signals.py` uses a real ClientHello produced by the local OpenSSL
