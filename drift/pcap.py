@@ -139,7 +139,7 @@ class Extractor:
         # device looked up in an earlier window is still not a direct contact.
         # Recency is when the lookup happened, not when the address was last
         # used: a lookup older than the last `limit` no longer covers it.
-        self.resolved = Recent(limit) if limit is not None else set()  # (device IP or MAC, address)
+        self.resolved = Recent(limit) if limit is not None else set()  # (owner, address): see assemble
         self.named = Recent(limit) if limit is not None else set()     # (device, dst) with an SNI/Host
         self.hellos: OrderedDict[tuple, bytearray] = OrderedDict()  # TCP flow -> ClientHello so far
         self.heads: OrderedDict[tuple, bytearray] = OrderedDict()   # TCP flow -> HTTP request head so far
@@ -197,9 +197,9 @@ class Extractor:
                 if not qname.endswith(_NOT_A_DESTINATION):
                     self._add(self._bucket(src)["dns"], qname)
             elif dns.qr == 1:
-                # An answer counts for the device it was sent to, by IP and by
-                # MAC: a dual-stack device may ask over IPv6 and connect over IPv4.
-                owners = (dst, pkt[Ether].dst.lower()) if Ether in pkt else (dst,)
+                # Owned by the address it was sent to and, where the frame has a
+                # MAC, by that MAC over this address family (see assemble).
+                owners = (dst, (pkt[Ether].dst.lower(), ":" in dst)) if Ether in pkt else (dst,)
                 for i in range(dns.ancount or 0):
                     try:
                         rr = dns.an[i]
@@ -263,22 +263,27 @@ def extract_domains(pcap_path: str) -> dict[str, dict]:
     return extractor.report()
 
 
-def assemble(names: dict[str, dict], contacted: dict[str, set], resolved: Container[tuple[str, str]],
+def assemble(names: dict[str, dict], contacted: dict[str, set], resolved: Container[tuple],
              named: Container[tuple[str, str]], macs: dict[str, str]) -> dict[str, dict]:
     """The per-device report every reader produces, pcap or Zeek.
 
     A device is anything that initiated something: a DNS query, a named
     connection, or a flow to a public address. Servers only answering
     never appear here. A direct IP contact is a public destination the
-    device opened a flow to that no DNS answer to that device (by its IP
-    or its MAC) handed out and no SNI or Host header of its own named.
+    device opened a flow to that no SNI or Host header of its own named
+    and no DNS answer to the device handed out: an answer to its address,
+    or one its MAC received over the other address family, since a
+    dual-stack device may ask over IPv6 and connect over IPv4. An answer
+    to another address of the same family behind the same MAC does not
+    count: behind a router or an extender, that is another device.
     """
     out = {}
     for ip in set(names) | set(contacted):
         v = names.get(ip, {"dns": (), "http": (), "sni": ()})
         mac = macs.get(ip)
+        other_family = (mac, ":" not in ip)
         direct = sorted(d for d in contacted.get(ip, ())
-                        if (ip, d) not in resolved and (mac, d) not in resolved and (ip, d) not in named)
+                        if (ip, d) not in resolved and (other_family, d) not in resolved and (ip, d) not in named)
         out[ip] = {"mac": mac, "dns": sorted(v["dns"]), "http": sorted(v["http"]),
                    "sni": sorted(v["sni"]), "direct_ips": direct}
     return out

@@ -201,6 +201,19 @@ class TestLookupsArePerDevice(unittest.TestCase):
         self.assertEqual(observed[DEVICE_IP]["direct_ips"], [])
         self.assertEqual(observed[self.OTHER_IP]["direct_ips"], [RESOLVED_IP])
 
+    def test_addresses_behind_one_mac_are_still_separate_devices(self):
+        """Behind a router or an extender that rewrites MACs, several devices
+        send from one MAC: one's lookup must not cover another's contact."""
+        from scapy.all import Ether
+        shared = "02:00:00:00:00:01"
+        observed = self.extract([
+            Ether(src="11:22:33:44:55:66", dst=shared) / self.answer(DEVICE_IP, "api.vendor.example", RESOLVED_IP),
+            Ether(src=shared, dst="11:22:33:44:55:66") / self.syn(DEVICE_IP, RESOLVED_IP),
+            Ether(src=shared, dst="11:22:33:44:55:66") / self.syn(self.OTHER_IP, RESOLVED_IP),
+        ])
+        self.assertEqual(observed[DEVICE_IP]["direct_ips"], [])
+        self.assertEqual(observed[self.OTHER_IP]["direct_ips"], [RESOLVED_IP])
+
     def test_capture_without_link_layer(self):
         observed = self.extract([
             self.answer(DEVICE_IP, "api.vendor.example", RESOLVED_IP),

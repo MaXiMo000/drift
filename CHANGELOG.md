@@ -15,7 +15,8 @@
 
 ### Fixed
 
-- DNS answers count only for the device that received them (by IP, or by MAC in a capture), so one device's lookup no longer hides another device's hardcoded-IP contact.
+- DNS answers count only for the device that received them (by its address, or by its MAC across address families in a capture), so one device's lookup no longer hides another device's hardcoded-IP contact.
+- A device whose IP and MAC match two different claims entries is `unverified`, instead of being checked against the IP's entry alone.
 - The webhook URL's host is parsed, so `http://localhost.evil.example` is no longer taken for localhost.
 - Unfinished TLS and HTTP flows are dropped oldest-first past 1,024 instead of all at once.
 - Docs: Encrypted Client Hello is listed among the limits, and the README opens with the pitch, the demo, one command and the limits.

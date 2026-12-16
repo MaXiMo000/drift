@@ -71,14 +71,21 @@ def check_device(device_id: str, observed: dict, claims: dict | None) -> dict:
 
 def check_pcap(observed_by_device: dict[str, dict], claims: dict[str, dict]) -> list[dict]:
     """A device's claims are found by its IP, or by its MAC -- so a claims
-    file keyed on MAC addresses survives a DHCP lease change. A declared
-    device the traffic never shows is `unverified`: a mistyped id or a
-    capture that missed the device must not read as a clean pass."""
+    file keyed on MAC addresses survives a DHCP lease change. A device
+    whose IP and MAC match two different entries, and a declared device
+    the traffic never shows, are `unverified`: a moved lease, a mistyped
+    id or a capture that missed the device must not read as a clean pass."""
     results, seen = [], set()
     for dev_id, obs in sorted(observed_by_device.items()):
         mac = (obs.get("mac") or "").lower()
         seen.update((dev_id, mac))
-        results.append(check_device(dev_id, obs, claims.get(dev_id) or (claims.get(mac) if mac else None)))
+        by_ip, by_mac = claims.get(dev_id), claims.get(mac) if mac else None
+        if by_ip and by_mac:  # two entries claim this device: which applies is not drift's to guess
+            results.append({**check_device(dev_id, obs, None), "detail": (
+                f"its address matches '{by_ip['name']}' and its MAC matches '{by_mac['name']}' in the "
+                "claims file -- a lease that moved? Keep one entry for each device")})
+        else:
+            results.append(check_device(dev_id, obs, by_ip or by_mac))
     for dev_id in sorted(set(claims) - seen):
         results.append({
             "device_id": dev_id, "mac": None, "seen": False, "observed_domains": [], "direct_ips": [],

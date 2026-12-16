@@ -238,8 +238,10 @@ Four signals, none of which needs anything decrypted:
   key shares make them bigger than one packet -- are reassembled first.
 - **HTTP `Host:` headers** -- cleartext HTTP only.
 - **Direct IP contacts** -- connections to a public address the device
-  never looked up (no DNS answer to that device in the capture, by its IP
-  or by its MAC; another device's lookup doesn't count) and never named
+  never looked up (no DNS answer to that device in the capture: to that
+  address, or to its MAC over the other address family, so a dual-stack
+  device's IPv6 lookups cover its IPv4 connections; another device's
+  lookup never counts) and never named
   (no SNI, no `Host:`). A device that talks to hardcoded IPs is exactly the
   one a DNS-only check misses. Each one fails the device unless it's in
   `allowed_ips`. Local-network traffic is never counted.
@@ -271,7 +273,12 @@ answered never shows up as a device.
 - **IP identity across a capture.** A claims file can name a device by
   MAC, and drift records the MAC seen for each source IP. But within one
   capture, if two devices held the same IP at different times, they're
-  still counted as one.
+  still counted as one. A device whose address and MAC match two
+  different entries is `unverified` rather than guessed.
+- **One MAC, several devices.** A claim keyed by MAC covers every address
+  that sends from that MAC. Behind a router or an extender that rewrites
+  MACs, that is several devices, all checked (and alerted on) as the one
+  you declared: key those by IP.
 
 ## Privacy
 
