@@ -13,7 +13,6 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
-import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -79,12 +78,12 @@ def send(results: list[dict], env_var: str, opener=urllib.request.urlopen) -> No
     text = summary(results)
     body = {"text": text, "content": text, "status": overall(results),
             "failed": [r["device_id"] for r in results if r["status"] == FAIL]}
-    request = urllib.request.Request(url, data=json.dumps(body).encode(),  # noqa: S310 - scheme checked above
-                                     headers={"Content-Type": "application/json"}, method="POST")
     try:
+        request = urllib.request.Request(url, data=json.dumps(body).encode(),  # noqa: S310 - scheme checked above
+                                         headers={"Content-Type": "application/json"}, method="POST")
         with opener(request, timeout=30) as response:
             response.read()
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-        # The URL itself is never in the message.
+    except Exception as exc:  # noqa: BLE001 -- urllib and http.client raise many types, and their messages can quote the URL
+        # Only the status code or the error's type: the URL is a credential.
         raise NotifyError(f"the webhook in ${env_var} did not accept it: "
                           f"{getattr(exc, 'code', '') or type(exc).__name__}") from None

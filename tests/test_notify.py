@@ -30,6 +30,12 @@ PASSED = {"device_id": "192.168.1.40", "seen": True, "status": "pass", "observed
           "direct_ips": [], "unexpected_domains": [], "unexpected_ips": []}
 
 
+def urllib_opener():
+    """The real urlopen: these URLs fail while the request is built, before any connection."""
+    import urllib.request
+    return urllib.request.urlopen
+
+
 class Response(io.BytesIO):
     def __enter__(self):
         return self
@@ -91,6 +97,24 @@ class TestSend(unittest.TestCase):
     def test_an_unset_variable_is_a_clear_error(self):
         with mock.patch.dict(os.environ, {}, clear=True), self.assertRaisesRegex(NotifyError, "is not set"):
             send([FAILED], "DRIFT_TEST_HOOK", opener=mock.Mock())
+
+    def test_errors_outside_urllib_never_escape_or_echo_the_url(self):
+        """http.client raises its own types, and their messages quote the
+        URL: credentials before the host, a space in the path, a response
+        cut short. Each is a NotifyError naming only its type."""
+        import http.client
+
+        def cut_short(request, timeout):
+            raise http.client.IncompleteRead(b"partial")
+        for url, opener in (("https://bot:s3cr3t@hooks.example/hook", urllib_opener()),
+                            ("https://hooks.example/a path/s3cr3t", urllib_opener()),
+                            ("https://hooks.example/s3cr3t", cut_short)):
+            with mock.patch.dict(os.environ, {"DRIFT_TEST_HOOK": url}), \
+                    self.assertRaises(NotifyError, msg=url) as caught:
+                send([FAILED], "DRIFT_TEST_HOOK", opener=opener)
+            self.assertNotIn("s3cr3t", str(caught.exception))
+            self.assertIsNone(caught.exception.__cause__)
+            self.assertTrue(caught.exception.__suppress_context__)
 
     def test_a_webhook_that_refuses_is_an_error_without_the_url(self):
         def opener(request, timeout):

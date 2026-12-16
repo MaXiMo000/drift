@@ -83,7 +83,7 @@ taken on the wrong interface. Unverified is never a silent pass.
 |---|---|
 | `0` | every device passed |
 | `1` | a device contacted something it is not allowed to (this wins over unverified) |
-| `2` | nothing failed, but something is unverified, or drift could not run (an unreadable capture, a bad claims file, a webhook that refused the alert, a crash); the reason is on stderr |
+| `2` | nothing failed, but something is unverified, or something went wrong (an unreadable capture, a bad claims file, a crash, a webhook that refused the alert); the reason is on stderr |
 
 `--allow-unverified` turns an unverified run into exit `0`; the report
 still says unverified, and a run that could not happen still exits `2`.
@@ -118,9 +118,11 @@ set): 171 devices, about 3,000 DNS names and 1,700 TLS server names, and
 the tab-separated and JSON logs of that traffic give identical results.
 
 **Alerts.** `--notify VAR` posts a summary to the Slack or Discord
-webhook URL held in the environment variable `VAR` whenever the run does
-not pass: a device failed, or something is unverified, so a capture that
-silently stopped still reaches you (`--notify-on always` for every run).
+webhook URL held in the environment variable `VAR` whenever the run exits
+non-zero: a device failed, or something is unverified, so a capture that
+silently stopped still reaches you. `--notify-on always` posts after every
+run; with `--allow-unverified`, an unverified run exits `0` and posts
+nothing.
 The summary names each failed declared device and up to three of its
 unexpected destinations, and only counts the rest; it never carries the
 full report (see Privacy). The URL is read from the environment, never
@@ -215,8 +217,12 @@ Each entry in `results`:
 | `direct_ips` | public addresses it contacted without looking up or naming them, sorted |
 | `unexpected_domains`, `unexpected_ips` | the ones outside its claims; non-empty only on `fail` |
 
-When drift could not run, stdout is empty, the reason is on stderr and the
-exit code is `2`. `tests/test_cli.py` pins every field above.
+When drift could not check anything (an unreadable capture, a bad claims
+file, a crash), stdout is empty, the reason is on stderr and the exit code
+is `2`. A webhook that refuses the alert fails after the report is
+printed: the report stands, the reason is on stderr, and the exit code is
+`2`, or `1` if a device failed. `tests/test_cli.py` pins every field
+above.
 
 ## How domains are actually extracted
 
