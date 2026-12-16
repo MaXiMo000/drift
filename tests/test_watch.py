@@ -33,7 +33,7 @@ def replaying(windows):
     """A sniff() that delivers one list of packets per call."""
     windows = iter(windows)
 
-    def sniff(iface, prn, store, timeout):
+    def sniff(iface, prn, store, timeout, chainCC):
         for pkt in next(windows, []):
             prn(pkt)
     return sniff
@@ -112,6 +112,39 @@ class TestWatch(unittest.TestCase):
         self.assertEqual(status, UNVERIFIED)
         self.assertEqual(lines, ["12:00:00 [??] 10.0.0.99: declared, but not seen yet"])
 
+    def test_ctrl_c_stops_the_watch_through_scapys_own_sniff(self):
+        """scapy's sniff() swallows KeyboardInterrupt unless asked not to,
+        which would make Ctrl-C end only the current window."""
+        from scapy.all import sniff as scapy_sniff
+        calls = 0
+
+        def interrupted(iface, prn, store, timeout, **kwargs):
+            nonlocal calls
+            calls += 1
+            seen = 0
+
+            def prn_then_ctrl_c(pkt):
+                nonlocal seen
+                seen += 1
+                if seen == 3:
+                    raise KeyboardInterrupt  # what a real Ctrl-C raises inside the capture loop
+                prn(pkt)
+            scapy_sniff(offline=str(FIXTURE), prn=prn_then_ctrl_c, store=store, **kwargs)
+
+        with self.assertRaises(KeyboardInterrupt):
+            watch(claims(["www.ethereal.com"]), iface="test0", window=1, rounds=3, out=lambda line: None,
+                  sniff=interrupted, clock=lambda fmt: "12:00:00")
+        self.assertEqual(calls, 1)
+
+    def test_an_alert_names_what_is_new_not_what_was_already_sent(self):
+        old = [f"{c}.tracker.example" for c in "abc"]
+        windows = [captured([query(n) for n in old]), captured([query(n) for n in old + ["z.tracker.example"]])]
+        with mock.patch("drift.watch.send") as send:
+            watch(claims([]), iface="test0", window=1, rounds=2, notify="HOOK", out=lambda line: None,
+                  sniff=replaying(windows), clock=lambda fmt: "12:00:00")
+        sent = [call.args[0][0]["unexpected_domains"] for call in send.call_args_list]
+        self.assertEqual(sent, [old, ["z.tracker.example"]])
+
     def test_no_capture_permission_is_a_clear_error(self):
         def denied(**kw):
             raise PermissionError("Operation not permitted")
@@ -144,6 +177,16 @@ class TestBoundedState(unittest.TestCase):
         reported = [n for line in lines for n in line.split("contacted ", 1)[1]
                     .removesuffix(", outside its declared allow-list").split(", ")]
         self.assertEqual(sorted(reported), sorted(names))  # each one, exactly once
+
+    def test_what_was_reported_is_bounded_too(self):
+        """Past `limit` violations the oldest is forgotten, so one that comes
+        back after that is reported again rather than remembered forever."""
+        names = [f"{c}.tracker.example" for c in "abcde"]
+        status, lines = self.run_watch(
+            claims([]), [captured([query(n) for n in names]), captured([query("a.tracker.example"),
+                                                                     query("e.tracker.example")])], limit=3)
+        again = lines[-1].split("contacted ", 1)[1]
+        self.assertEqual((status, again), (FAIL, "a.tracker.example, outside its declared allow-list"))
 
     def test_recent_forgets_the_oldest_first(self):
         recent = Recent(3)

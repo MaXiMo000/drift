@@ -49,10 +49,13 @@ def watch(claims: dict, *, iface: str | None, window: float, rounds: int | None 
             device = r["device_id"]
             if r["status"] == FAIL:
                 failed = True
-                new = [d for d in r["unexpected_domains"] + r["unexpected_ips"] if (device, d) not in reported]
+                new_domains = [d for d in r["unexpected_domains"] if (device, d) not in reported]
+                new_ips = [d for d in r["unexpected_ips"] if (device, d) not in reported]
+                new = new_domains + new_ips
                 if new:
                     reported.update((device, d) for d in new)
-                    fresh.append(r)
+                    # The alert names only what is new, as the printed line does.
+                    fresh.append({**r, "unexpected_domains": new_domains, "unexpected_ips": new_ips})
                     out(f"{clock('%H:%M:%S')} [XX] {device}: contacted {', '.join(new)}, "
                         "outside its declared allow-list")
             elif r["status"] == UNVERIFIED:
@@ -76,7 +79,8 @@ def watch(claims: dict, *, iface: str | None, window: float, rounds: int | None 
     done = 0
     while rounds is None or done < rounds:
         try:
-            sniff(iface=iface, prn=on_packet, store=False, timeout=window)
+            # chainCC: scapy's sniff() otherwise swallows Ctrl-C and only the window ends.
+            sniff(iface=iface, prn=on_packet, store=False, timeout=window, chainCC=True)
         except (PermissionError, OSError) as exc:
             raise CaptureError(
                 f"could not capture on {iface or 'the default interface'}: {exc} -- live capture "

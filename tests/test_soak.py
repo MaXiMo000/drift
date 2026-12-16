@@ -78,7 +78,7 @@ class TestSoak(unittest.TestCase):
     def test_watch_memory_levels_off_and_stays_level(self):
         samples, windows, printed = [], iter(range(WINDOWS)), 0
 
-        def sniff(iface, prn, store, timeout):
+        def sniff(iface, prn, store, timeout, chainCC):
             samples.append(tracemalloc.get_traced_memory()[0])
             for pkt in traffic(next(windows)):
                 prn(pkt)
