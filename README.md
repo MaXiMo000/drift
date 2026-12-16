@@ -189,7 +189,8 @@ Four signals, none of which needs anything decrypted:
   key shares make them bigger than one packet -- are reassembled first.
 - **HTTP `Host:` headers** -- cleartext HTTP only.
 - **Direct IP contacts** -- connections to a public address the device
-  never looked up (no DNS answer anywhere in the capture) and never named
+  never looked up (no DNS answer to that device in the capture, by its IP
+  or by its MAC; another device's lookup doesn't count) and never named
   (no SNI, no `Host:`). A device that talks to hardcoded IPs is exactly the
   one a DNS-only check misses. Each one fails the device unless it's in
   `allowed_ips`. Local-network traffic is never counted.
@@ -205,12 +206,19 @@ answered never shows up as a device.
   therefore shows up as a direct-IP contact, not by name.
 - **Doesn't see names inside DNS-over-HTTPS** -- only the TLS SNI of the
   DoH server itself.
+- **Doesn't see through Encrypted Client Hello (ECH).** With ECH the real
+  server name is encrypted, and the SNI in the clear is the provider's
+  public name (a CDN's, say), so the device is checked against that name,
+  not the site it reached. A plain DNS lookup, where the device made one,
+  still names the real site.
 - **No way to see traffic it isn't given.** `drift watch` reads the
   interface it runs on; getting a device's traffic there (a mirror port,
   running on the router, a Pi as the access point) is the network's job.
 - **No MAC addresses from Zeek** unless its conn.log records
   `orig_l2_addr`, which Zeek's default configuration does not. Without
-  it, Zeek-read devices are keyed by IP only.
+  it, Zeek-read devices are keyed by IP only, and a lookup a dual-stack
+  device made over IPv6 doesn't cover its IPv4 connections (in a capture,
+  its MAC ties the two together).
 - **IP identity across a capture.** A claims file can name a device by
   MAC, and drift records the MAC seen for each source IP. But within one
   capture, if two devices held the same IP at different times, they're

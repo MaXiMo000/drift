@@ -3,7 +3,7 @@
 A network that already runs Zeek has these four logs, and they carry the
 same four signals drift reads from packets:
 
-- dns.log   -- `query` per client, and the addresses its `answers` handed out
+- dns.log   -- `query` per client, and the addresses its `answers` handed that client
 - ssl.log   -- `server_name`, the TLS SNI
 - http.log  -- `host`, the Host header
 - conn.log  -- every flow the device opened, for direct-IP contacts
@@ -100,7 +100,7 @@ def extract_zeek(directory: str | pathlib.Path) -> dict[str, dict]:
     logs = find_logs(directory)
     names: dict[str, dict] = {}
     contacted: dict[str, set[str]] = {}
-    resolved: set[str] = set()
+    resolved: set[tuple[str, str]] = set()
     named: set[tuple[str, str]] = set()
     macs: dict[str, str] = {}
 
@@ -115,7 +115,8 @@ def extract_zeek(directory: str | pathlib.Path) -> dict[str, dict]:
         src, query = r.get("id.orig_h"), str(r.get("query") or "").rstrip(".").lower()
         if src and query and not query.endswith(_NOT_A_DESTINATION):
             bucket(src)["dns"].add(query)
-        resolved.update(a for a in _as_list(r.get("answers")) if _is_ip(a))
+        if src:  # dns.log has no MACs: an answer counts for the address that asked
+            resolved.update((src, a) for a in _as_list(r.get("answers")) if _is_ip(a))
 
     for log, key, signal in (("ssl", "server_name", "sni"), ("http", "host", "http")):
         for r in records(log):

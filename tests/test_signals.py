@@ -162,6 +162,55 @@ class TestCapture(unittest.TestCase):
         self.assertIn(DEVICE_MAC, out.getvalue())
 
 
+class TestLookupsArePerDevice(unittest.TestCase):
+    """One device's DNS answer must not hide another device's hardcoded-IP
+    contact with the same address."""
+    OTHER_IP, OTHER_MAC = "192.168.1.43", "aa:bb:cc:00:11:33"
+    DEVICE_V6 = "2001:db8::42"
+    V6_ASKED_IP = "93.184.215.15"   # looked up over IPv6, then reached over IPv4
+
+    def extract(self, pkts) -> dict:
+        from scapy.all import wrpcap
+        with tempfile.TemporaryDirectory() as d:
+            path = str(pathlib.Path(d) / "c.pcap")
+            wrpcap(path, pkts)
+            return extract_domains(path)
+
+    def answer(self, to_ip, name, addr):
+        from scapy.all import DNS, DNSQR, DNSRR, IP, IPv6, UDP
+        ip = IPv6(src="2001:db8::1", dst=to_ip) if ":" in to_ip else IP(src="192.168.1.1", dst=to_ip)
+        return ip / UDP(sport=53, dport=5353) / DNS(
+            id=1, qr=1, qd=DNSQR(qname=name), an=DNSRR(rrname=name, type="A", rdata=addr))
+
+    def syn(self, src, dst):
+        from scapy.all import IP, TCP
+        return IP(src=src, dst=dst) / TCP(sport=50000, dport=443, flags="S")
+
+    def test_ethernet_capture(self):
+        from scapy.all import Ether
+        router = "11:22:33:44:55:66"
+        device, other = Ether(src=DEVICE_MAC, dst=router), Ether(src=self.OTHER_MAC, dst=router)
+        to_device = Ether(src=router, dst=DEVICE_MAC)
+        observed = self.extract([
+            to_device / self.answer(DEVICE_IP, "api.vendor.example", RESOLVED_IP),
+            device / self.syn(DEVICE_IP, RESOLVED_IP),
+            other / self.syn(self.OTHER_IP, RESOLVED_IP),          # never looked it up itself
+            to_device / self.answer(self.DEVICE_V6, "v6.vendor.example", self.V6_ASKED_IP),
+            device / self.syn(DEVICE_IP, self.V6_ASKED_IP),        # same MAC, other address family
+        ])
+        self.assertEqual(observed[DEVICE_IP]["direct_ips"], [])
+        self.assertEqual(observed[self.OTHER_IP]["direct_ips"], [RESOLVED_IP])
+
+    def test_capture_without_link_layer(self):
+        observed = self.extract([
+            self.answer(DEVICE_IP, "api.vendor.example", RESOLVED_IP),
+            self.syn(DEVICE_IP, RESOLVED_IP),
+            self.syn(self.OTHER_IP, RESOLVED_IP),
+        ])
+        self.assertEqual(observed[DEVICE_IP]["direct_ips"], [])
+        self.assertEqual(observed[self.OTHER_IP]["direct_ips"], [RESOLVED_IP])
+
+
 # The shape of RFC 8520's own example (Appendix A): device-to-cloud ACLs
 # naming the manufacturer's servers by DNS name.
 MUD_FILE = {

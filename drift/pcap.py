@@ -13,14 +13,16 @@ Four signals, all readable without decrypting anything:
   way (DNS-over-HTTPS, a cached answer from before the capture started).
 - HTTP `Host:` headers -- cleartext HTTP only.
 - Direct IP contacts -- connections to a public address the device never
-  looked up (no DNS answer in the capture) and never named (no SNI, no
-  Host header). A device that talks to hardcoded IPs is exactly the one a
-  DNS-only check misses.
+  looked up (no DNS answer to that device in the capture; another device's
+  lookup does not count) and never named (no SNI, no Host header). A device
+  that talks to hardcoded IPs is exactly the one a DNS-only check misses.
 
 Not read: QUIC (its ClientHello is encrypted with keys derived from the
-connection ID -- decryptable, but real work of its own), and names inside
-DNS-over-HTTPS. A QUIC connection still shows up as a direct IP contact
-unless the device resolved that address via plain DNS first.
+connection ID -- decryptable, but real work of its own), names inside
+DNS-over-HTTPS, and the inner server name of an Encrypted Client Hello
+(ECH), where the SNI in the clear is the provider's public name. A QUIC
+connection still shows up as a direct IP contact unless the device
+resolved that address via plain DNS first.
 """
 from __future__ import annotations
 
@@ -100,7 +102,7 @@ class Extractor:
         from scapy.packet import Raw
         self._layers = (DNS, IP, TCP, UDP, IPv6, Ether, Raw)
         self.result: dict[str, dict] = {}
-        self.resolved: set[str] = set()          # every address any DNS answer handed out
+        self.resolved: set[tuple[str, str]] = set()  # (device IP or MAC, address) for each DNS answer
         self.named: set[tuple[str, str]] = set()  # (device, dst) pairs that carried an SNI/Host name
         self.contacted: dict[str, set[str]] = {}  # device -> public destinations it opened a flow to
         self.hellos: dict[tuple, bytearray] = {}  # TCP flow -> ClientHello bytes being reassembled
@@ -134,13 +136,16 @@ class Extractor:
                 if not qname.endswith(_NOT_A_DESTINATION):
                     self._bucket(src)["dns"].add(qname)
             elif dns.qr == 1:
+                # An answer counts for the device it was sent to, by IP and by
+                # MAC: a dual-stack device may ask over IPv6 and connect over IPv4.
+                owners = (dst, pkt[Ether].dst.lower()) if Ether in pkt else (dst,)
                 for i in range(dns.ancount or 0):
                     try:
                         rr = dns.an[i]
                     except (IndexError, TypeError):
                         break
                     if getattr(rr, "type", None) in (1, 28):  # A, AAAA
-                        self.resolved.add(str(rr.rdata))
+                        self.resolved.update((owner, str(rr.rdata)) for owner in owners)
             return  # DNS traffic itself is never a "direct IP" contact
 
         if TCP in pkt:
@@ -201,20 +206,22 @@ def extract_domains(pcap_path: str) -> dict[str, dict]:
     return extractor.report()
 
 
-def assemble(names: dict[str, dict], contacted: dict[str, set], resolved: set[str],
+def assemble(names: dict[str, dict], contacted: dict[str, set], resolved: set[tuple[str, str]],
              named: set[tuple[str, str]], macs: dict[str, str]) -> dict[str, dict]:
     """The per-device report every reader produces, pcap or Zeek.
 
     A device is anything that initiated something: a DNS query, a named
     connection, or a flow to a public address. Servers only answering
     never appear here. A direct IP contact is a public destination the
-    device opened a flow to that no DNS answer handed out and no SNI or
-    Host header named.
+    device opened a flow to that no DNS answer to that device (by its IP
+    or its MAC) handed out and no SNI or Host header of its own named.
     """
     out = {}
     for ip in set(names) | set(contacted):
         v = names.get(ip, {"dns": (), "http": (), "sni": ()})
-        direct = sorted(d for d in contacted.get(ip, ()) if d not in resolved and (ip, d) not in named)
-        out[ip] = {"mac": macs.get(ip), "dns": sorted(v["dns"]), "http": sorted(v["http"]),
+        mac = macs.get(ip)
+        direct = sorted(d for d in contacted.get(ip, ())
+                        if (ip, d) not in resolved and (mac, d) not in resolved and (ip, d) not in named)
+        out[ip] = {"mac": mac, "dns": sorted(v["dns"]), "http": sorted(v["http"]),
                    "sni": sorted(v["sni"]), "direct_ips": direct}
     return out

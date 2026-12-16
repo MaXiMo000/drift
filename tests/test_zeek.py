@@ -102,6 +102,18 @@ class TestZeek(unittest.TestCase):
         self.assertEqual(laptop["sni"], ["mail.example.org"])
         self.assertEqual(laptop["direct_ips"], ["93.184.215.21"])
 
+    def test_one_devices_lookup_never_covers_another_devices_contact(self):
+        logs = pathlib.Path(self.tmp.name) / "shared"
+        logs.mkdir()
+        (logs / "dns.json").write_text(json.dumps(
+            {"id.orig_h": CAM, "query": "cloud.camvendor.example", "answers": ["93.184.215.10"]}) + "\n")
+        (logs / "conn.json").write_text("".join(
+            json.dumps({"id.orig_h": src, "id.resp_h": "93.184.215.10", "id.resp_p": 443, "proto": "tcp"}) + "\n"
+            for src in (CAM, LAPTOP)))
+        observed = extract_zeek(logs)
+        self.assertEqual(observed[CAM]["direct_ips"], [])
+        self.assertEqual(observed[LAPTOP]["direct_ips"], ["93.184.215.10"])
+
     def test_an_empty_folder_is_an_error_not_a_clean_network(self):
         empty = pathlib.Path(self.tmp.name) / "empty"
         empty.mkdir()

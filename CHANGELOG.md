@@ -7,6 +7,7 @@
 - Exit codes: `0` every device passed, `1` a device failed, `2` nothing failed but something is unverified or drift could not run. Unverified runs used to exit `0`, and errors `1`. `--allow-unverified` exits `0` when nothing failed. `drift watch --rounds` follows the same codes; Ctrl-C exits 130.
 - `--notify` alerts whenever a run does not pass, not only when a device fails.
 - `--notify` sends a summary only: the full per-device results, including bystander devices' domains, are no longer posted. The webhook URL's host is parsed, so `http://localhost.evil.example` is refused.
+- DNS answers count only for the device that received them (by IP, or by MAC in a capture), so one device's lookup no longer hides another device's hardcoded-IP contact. ECH is listed among the limits.
 
 ## 0.4.1 - 2026-10-16
 
