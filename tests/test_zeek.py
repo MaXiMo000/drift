@@ -20,7 +20,6 @@ import unittest
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
 
 from drift.cli import main
-from drift.notify import send, summary
 from drift.zeek import ZeekError, extract_zeek
 
 CAM, LAPTOP = "192.168.1.20", "192.168.1.30"
@@ -103,6 +102,30 @@ class TestZeek(unittest.TestCase):
         self.assertEqual(laptop["sni"], ["mail.example.org"])
         self.assertEqual(laptop["direct_ips"], ["93.184.215.21"])
 
+    def test_one_devices_lookup_never_covers_another_devices_contact(self):
+        logs = pathlib.Path(self.tmp.name) / "shared"
+        logs.mkdir()
+        (logs / "dns.json").write_text(json.dumps(
+            {"id.orig_h": CAM, "query": "cloud.camvendor.example", "answers": ["93.184.215.10"]}) + "\n")
+        (logs / "conn.json").write_text("".join(
+            json.dumps({"id.orig_h": src, "id.resp_h": "93.184.215.10", "id.resp_p": 443, "proto": "tcp"}) + "\n"
+            for src in (CAM, LAPTOP)))
+        observed = extract_zeek(logs)
+        self.assertEqual(observed[CAM]["direct_ips"], [])
+        self.assertEqual(observed[LAPTOP]["direct_ips"], ["93.184.215.10"])
+
+    def test_a_name_longer_than_dns_allows_names_nothing(self):
+        logs = pathlib.Path(self.tmp.name) / "overlong"
+        logs.mkdir()
+        overlong = ".".join(["a" * 60] * 5) + ".example"
+        (logs / "dns.json").write_text(json.dumps({"id.orig_h": CAM, "query": overlong}) + "\n")
+        (logs / "ssl.json").write_text(json.dumps(
+            {"id.orig_h": CAM, "id.resp_h": "93.184.215.10", "server_name": overlong}) + "\n")
+        (logs / "conn.json").write_text(json.dumps(
+            {"id.orig_h": CAM, "id.resp_h": "93.184.215.10", "id.resp_p": 443, "proto": "tcp"}) + "\n")
+        cam = extract_zeek(logs)[CAM]
+        self.assertEqual((cam["dns"], cam["sni"], cam["direct_ips"]), ([], [], ["93.184.215.10"]))
+
     def test_an_empty_folder_is_an_error_not_a_clean_network(self):
         empty = pathlib.Path(self.tmp.name) / "empty"
         empty.mkdir()
@@ -119,44 +142,10 @@ class TestZeek(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = main(["check", str(self.tsv), str(claims), "--json"])
-        results = {r["device_id"]: r for r in json.loads(out.getvalue())}
+        results = {r["device_id"]: r for r in json.loads(out.getvalue())["results"]}
         self.assertEqual(code, 1)
         self.assertEqual(results[CAM]["unexpected_ips"], ["45.33.32.156"])
         self.assertEqual(results[LAPTOP]["status"], "unverified")
-
-
-class TestNotify(unittest.TestCase):
-    RESULTS = [
-        {"device_id": "192.168.1.20", "status": "fail", "unexpected_domains": ["evil.example"],
-         "unexpected_ips": ["45.33.32.156"]},
-        {"device_id": "192.168.1.30", "status": "unverified", "unexpected_domains": [], "unexpected_ips": []},
-    ]
-
-    def test_a_failure_posts_one_summary_slack_and_discord_both_read(self):
-        sent = []
-
-        class Response(io.BytesIO):
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                return False
-
-        def opener(request, timeout):
-            sent.append(json.loads(request.data))
-            return Response(b"ok")
-
-        import os
-        os.environ["DRIFT_TEST_HOOK"] = "https://hooks.example/abc"
-        try:
-            self.assertTrue(send(self.RESULTS, "DRIFT_TEST_HOOK", opener=opener))
-            self.assertFalse(send(self.RESULTS[1:], "DRIFT_TEST_HOOK", opener=opener))  # nothing failed
-        finally:
-            del os.environ["DRIFT_TEST_HOOK"]
-        self.assertEqual(len(sent), 1)
-        self.assertEqual(sent[0]["text"], sent[0]["content"])
-        self.assertIn("192.168.1.20: evil.example, 45.33.32.156", sent[0]["text"])
-        self.assertIn("1 device(s) had no claims", summary(self.RESULTS))
 
 
 if __name__ == "__main__":

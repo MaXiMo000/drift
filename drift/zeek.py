@@ -3,7 +3,7 @@
 A network that already runs Zeek has these four logs, and they carry the
 same four signals drift reads from packets:
 
-- dns.log   -- `query` per client, and the addresses its `answers` handed out
+- dns.log   -- `query` per client, and the addresses its `answers` handed that client
 - ssl.log   -- `server_name`, the TLS SNI
 - http.log  -- `host`, the Host header
 - conn.log  -- every flow the device opened, for direct-IP contacts
@@ -21,7 +21,7 @@ import json
 import pathlib
 from collections.abc import Iterator
 
-from .pcap import _NOT_A_DESTINATION, _is_public, assemble
+from .pcap import _MAX_NAME, _NOT_A_DESTINATION, _is_public, assemble
 
 LOGS = ("dns", "ssl", "http", "conn")
 _NOT_DIRECT_UDP = (53, 67, 68, 123, 5353)  # the same ports the pcap reader skips
@@ -100,7 +100,7 @@ def extract_zeek(directory: str | pathlib.Path) -> dict[str, dict]:
     logs = find_logs(directory)
     names: dict[str, dict] = {}
     contacted: dict[str, set[str]] = {}
-    resolved: set[str] = set()
+    resolved: set[tuple[str, str]] = set()
     named: set[tuple[str, str]] = set()
     macs: dict[str, str] = {}
 
@@ -113,17 +113,18 @@ def extract_zeek(directory: str | pathlib.Path) -> dict[str, dict]:
 
     for r in records("dns"):
         src, query = r.get("id.orig_h"), str(r.get("query") or "").rstrip(".").lower()
-        if src and query and not query.endswith(_NOT_A_DESTINATION):
+        if src and 0 < len(query) <= _MAX_NAME and not query.endswith(_NOT_A_DESTINATION):
             bucket(src)["dns"].add(query)
-        resolved.update(a for a in _as_list(r.get("answers")) if _is_ip(a))
+        if src:  # dns.log has no MACs: an answer counts for the address that asked
+            resolved.update((src, a) for a in _as_list(r.get("answers")) if _is_ip(a))
 
     for log, key, signal in (("ssl", "server_name", "sni"), ("http", "host", "http")):
         for r in records(log):
             src, dst, value = r.get("id.orig_h"), r.get("id.resp_h"), r.get(key)
-            if src and value:
-                host = str(value).rstrip(".").lower()
-                if signal == "http":
-                    host = host.split(":")[0]
+            host = str(value or "").rstrip(".").lower()
+            if signal == "http":
+                host = host.split(":")[0]
+            if src and 0 < len(host) <= _MAX_NAME:
                 bucket(src)[signal].add(host)
                 named.add((src, dst))
 

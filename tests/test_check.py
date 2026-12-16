@@ -7,7 +7,7 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
 
-from drift.check import FAIL, PASS, UNVERIFIED, check_device, check_pcap
+from drift.check import FAIL, PASS, UNVERIFIED, check_device, check_pcap, overall
 
 
 class TestCheckDevice(unittest.TestCase):
@@ -79,6 +79,45 @@ class TestCheckPcap(unittest.TestCase):
         self.assertEqual([r["device_id"] for r in results], ["10.0.0.1", "10.0.0.2"])
         self.assertEqual(results[0]["status"], PASS)
         self.assertEqual(results[1]["status"], UNVERIFIED)  # 10.0.0.2 has no claims entry
+
+    def test_a_declared_device_the_traffic_never_shows_is_unverified(self):
+        """A mistyped MAC, or a capture taken on the wrong interface, must
+        not read as a clean pass."""
+        observed = {"10.0.0.1": {"mac": "aa:bb:cc:00:00:01", "dns": ["vendor.com"], "http": []}}
+        claims = {"10.0.0.1": {"name": "bulb", "allowed_domains": ["vendor.com"]},
+                  "aa:bb:cc:00:00:99": {"name": "camera", "allowed_domains": []}}
+        results = check_pcap(observed, claims)
+        self.assertEqual([(r["device_id"], r["seen"], r["status"]) for r in results],
+                         [("10.0.0.1", True, PASS), ("aa:bb:cc:00:00:99", False, UNVERIFIED)])
+        self.assertIn("'camera' is declared but never appeared", results[1]["detail"])
+
+    def test_an_address_and_a_mac_claiming_one_device_is_unverified_not_a_guess(self):
+        """The camera (claimed by MAC) took over the bulb's old lease (claimed
+        by IP). Checking it against either entry alone could pass it on the
+        wrong allow-list; neither entry is reported unseen either."""
+        observed = {"10.0.0.50": {"mac": "aa:bb:cc:00:00:01", "dns": ["vendor.com"], "http": []}}
+        claims = {"10.0.0.50": {"name": "bulb", "allowed_domains": ["vendor.com"]},
+                  "aa:bb:cc:00:00:01": {"name": "camera", "allowed_domains": ["cam.example"]}}
+        results = check_pcap(observed, claims)
+        self.assertEqual([(r["device_id"], r["status"]) for r in results], [("10.0.0.50", UNVERIFIED)])
+        self.assertIn("matches 'bulb' and its MAC matches 'camera'", results[0]["detail"])
+        self.assertEqual(overall(results), UNVERIFIED)
+
+    def test_nothing_observed_reports_every_declared_device(self):
+        claims = {"10.0.0.1": {"name": "a", "allowed_domains": []}, "10.0.0.2": {"name": "b", "allowed_domains": []}}
+        self.assertEqual([r["status"] for r in check_pcap({}, claims)], [UNVERIFIED, UNVERIFIED])
+
+
+class TestOverall(unittest.TestCase):
+    def test_fail_outranks_unverified_which_outranks_pass(self):
+        def results(*statuses):
+            return [{"status": s} for s in statuses]
+        self.assertEqual(overall(results(PASS, PASS)), PASS)
+        self.assertEqual(overall(results(PASS, UNVERIFIED)), UNVERIFIED)
+        self.assertEqual(overall(results(UNVERIFIED, FAIL, PASS)), FAIL)
+
+    def test_nothing_checked_is_unverified_never_a_pass(self):
+        self.assertEqual(overall([]), UNVERIFIED)
 
 
 if __name__ == "__main__":

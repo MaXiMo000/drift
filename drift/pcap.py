@@ -13,18 +13,22 @@ Four signals, all readable without decrypting anything:
   way (DNS-over-HTTPS, a cached answer from before the capture started).
 - HTTP `Host:` headers -- cleartext HTTP only.
 - Direct IP contacts -- connections to a public address the device never
-  looked up (no DNS answer in the capture) and never named (no SNI, no
-  Host header). A device that talks to hardcoded IPs is exactly the one a
-  DNS-only check misses.
+  looked up (no DNS answer to that device in the capture; another device's
+  lookup does not count) and never named (no SNI, no Host header). A device
+  that talks to hardcoded IPs is exactly the one a DNS-only check misses.
 
 Not read: QUIC (its ClientHello is encrypted with keys derived from the
-connection ID -- decryptable, but real work of its own), and names inside
-DNS-over-HTTPS. A QUIC connection still shows up as a direct IP contact
-unless the device resolved that address via plain DNS first.
+connection ID -- decryptable, but real work of its own), names inside
+DNS-over-HTTPS, and the inner server name of an Encrypted Client Hello
+(ECH), where the SNI in the clear is the provider's public name. A QUIC
+connection still shows up as a direct IP contact unless the device
+resolved that address via plain DNS first.
 """
 from __future__ import annotations
 
 import ipaddress
+from collections import OrderedDict
+from collections.abc import Container
 
 
 def _parse_host_header(data: bytes) -> str | None:
@@ -79,36 +83,97 @@ _MAX_REQUEST_HEAD = 8 * 1024
 # address is -- often its own), multicast DNS on the local link, and the
 # resolver's search-domain retries ("digg.com.localdomain").
 _NOT_A_DESTINATION = (".in-addr.arpa", ".ip6.arpa", ".local", ".localdomain")
+# The longest a DNS name can be. Anything longer names no destination, and
+# keeping it would let a single entry of the watch's bounded state be KBs.
+_MAX_NAME = 253
 
 
-# Partial flows a long live capture never sees finish (a ClientHello whose
-# rest was dropped) would otherwise pile up forever.
-# ponytail: cleared wholesale past this many; per-flow expiry if it ever matters.
-_MAX_PENDING_FLOWS = 4096
+# Flows a live capture never sees finish (a ClientHello whose rest was
+# dropped) are capped: past this many, the oldest unfinished one is dropped.
+_MAX_PENDING_FLOWS = 1024
+
+
+class Recent:
+    """A set that keeps only its `limit` most recently added items, dropping
+    the oldest first."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self._items: OrderedDict = OrderedDict()
+
+    def add(self, item) -> None:
+        self._items[item] = None
+        self._items.move_to_end(item)
+        if len(self._items) > self.limit:
+            self._items.popitem(last=False)
+
+    def update(self, items) -> None:
+        for item in items:
+            self.add(item)
+
+    def __contains__(self, item) -> bool:
+        return item in self._items
+
+    def __len__(self) -> int:
+        return len(self._items)
 
 
 class Extractor:
     """Reads packets one at a time and keeps what each device contacted.
-    `extract_domains` feeds it a capture file; `drift watch` feeds it a live
-    interface, so both read packets with the same code."""
+    `extract_domains` feeds it a capture file and keeps everything. `drift
+    watch` feeds it a live interface with a `limit`: it checks the evidence
+    when a window ends or once `full()`, then calls `forget()`, so memory
+    stays bounded however long it runs."""
 
-    def __init__(self):
+    def __init__(self, limit: int | None = None):
         from scapy.layers.dns import DNS  # imported here, not at module load, so
         from scapy.layers.inet import IP, TCP, UDP  # importing drift.claims/drift.check
         from scapy.layers.inet6 import IPv6  # never requires scapy at all
         from scapy.layers.l2 import Ether
         from scapy.packet import Raw
         self._layers = (DNS, IP, TCP, UDP, IPv6, Ether, Raw)
-        self.result: dict[str, dict] = {}
-        self.resolved: set[str] = set()          # every address any DNS answer handed out
-        self.named: set[tuple[str, str]] = set()  # (device, dst) pairs that carried an SNI/Host name
+        self.limit = limit
+        # Evidence, until forget(); `size` counts its entries.
+        self.result: dict[str, dict] = {}         # device -> the names it looked up or used
         self.contacted: dict[str, set[str]] = {}  # device -> public destinations it opened a flow to
-        self.hellos: dict[tuple, bytearray] = {}  # TCP flow -> ClientHello bytes being reassembled
-        self.heads: dict[tuple, bytearray] = {}   # TCP flow -> HTTP request head being reassembled
         self.macs: dict[str, str] = {}            # first MAC seen sending from each IP
+        self.size = 0
+        # Kept across forget(), the `limit` most recent of each, so an address a
+        # device looked up in an earlier window is still not a direct contact.
+        # Recency is when the lookup happened, not when the address was last
+        # used: a lookup older than the last `limit` no longer covers it.
+        self.resolved = Recent(limit) if limit is not None else set()  # (owner, address): see assemble
+        self.named = Recent(limit) if limit is not None else set()     # (device, dst) with an SNI/Host
+        self.hellos: OrderedDict[tuple, bytearray] = OrderedDict()  # TCP flow -> ClientHello so far
+        self.heads: OrderedDict[tuple, bytearray] = OrderedDict()   # TCP flow -> HTTP request head so far
+
+    def full(self) -> bool:
+        return self.limit is not None and self.size >= self.limit
+
+    def forget(self) -> None:
+        """Drop the evidence a check has used: lookups, names and unfinished
+        flows are kept."""
+        self.result, self.contacted, self.macs, self.size = {}, {}, {}, 0
+
+    def _add(self, found: set[str], value: str) -> None:
+        if value not in found:
+            found.add(value)
+            self.size += 1
 
     def _bucket(self, ip: str) -> dict:
         return self.result.setdefault(ip, {"dns": set(), "http": set(), "sni": set()})
+
+    @staticmethod
+    def _pending(flows: OrderedDict, flow: tuple) -> bytearray:
+        """The bytes gathered so far on an unfinished flow. Dropping the
+        oldest loses only that flow's name: its address then counts as a
+        direct contact unless the device looked it up, so nothing goes
+        unchecked."""
+        if flow not in flows:
+            if len(flows) >= _MAX_PENDING_FLOWS:
+                flows.popitem(last=False)
+            flows[flow] = bytearray()
+        return flows[flow]
 
     def feed(self, pkt) -> None:
         DNS, IP, TCP, UDP, IPv6, Ether, Raw = self._layers
@@ -119,8 +184,9 @@ class Extractor:
         else:
             return
 
-        if Ether in pkt:
-            self.macs.setdefault(src, pkt[Ether].src.lower())
+        if Ether in pkt and src not in self.macs:
+            self.macs[src] = pkt[Ether].src.lower()
+            self.size += 1
 
         if DNS in pkt:
             dns = pkt[DNS]
@@ -131,54 +197,53 @@ class Extractor:
                 if isinstance(qname, bytes):
                     qname = qname.decode("ascii", errors="replace")
                 qname = qname.rstrip(".").lower()
-                if not qname.endswith(_NOT_A_DESTINATION):
-                    self._bucket(src)["dns"].add(qname)
+                if len(qname) <= _MAX_NAME and not qname.endswith(_NOT_A_DESTINATION):
+                    self._add(self._bucket(src)["dns"], qname)
             elif dns.qr == 1:
+                # Owned by the address it was sent to and, where the frame has a
+                # MAC, by that MAC over this address family (see assemble).
+                owners = (dst, (pkt[Ether].dst.lower(), ":" in dst)) if Ether in pkt else (dst,)
                 for i in range(dns.ancount or 0):
                     try:
                         rr = dns.an[i]
                     except (IndexError, TypeError):
                         break
                     if getattr(rr, "type", None) in (1, 28):  # A, AAAA
-                        self.resolved.add(str(rr.rdata))
+                        self.resolved.update((owner, str(rr.rdata)) for owner in owners)
             return  # DNS traffic itself is never a "direct IP" contact
 
         if TCP in pkt:
             tcp = pkt[TCP]
             if tcp.flags & 0x02 and not tcp.flags & 0x10 and _is_public(dst):  # SYN, not SYN-ACK
-                self.contacted.setdefault(src, set()).add(dst)
+                self._add(self.contacted.setdefault(src, set()), dst)
             if Raw not in pkt:
                 return
             data = bytes(pkt[Raw])
             flow = (src, tcp.sport, dst, tcp.dport)
             if flow in self.hellos or data[:2] == b"\x16\x03":
-                if len(self.hellos) > _MAX_PENDING_FLOWS:
-                    self.hellos.clear()
-                buf = self.hellos.setdefault(flow, bytearray())
+                buf = self._pending(self.hellos, flow)
                 buf += data
                 need = 5 + int.from_bytes(buf[3:5], "big") if len(buf) >= 5 else _MAX_HELLO
                 if len(buf) >= need or len(buf) >= _MAX_HELLO:
                     # In-order reassembly only, no retransmit or
                     # out-of-order handling; enough for a ClientHello.
                     sni = parse_client_hello_sni(bytes(self.hellos.pop(flow)))
-                    if sni:
-                        self._bucket(src)["sni"].add(sni)
+                    if sni and len(sni) <= _MAX_NAME:
+                        self._add(self._bucket(src)["sni"], sni)
                         self.named.add((src, dst))
                 return
             if flow in self.heads or data.startswith(
                     (b"GET ", b"POST ", b"HEAD ", b"PUT ", b"DELETE ", b"PATCH ", b"OPTIONS ")):
-                if len(self.heads) > _MAX_PENDING_FLOWS:
-                    self.heads.clear()
-                buf = self.heads.setdefault(flow, bytearray())
+                buf = self._pending(self.heads, flow)
                 buf += data
                 if b"\r\n\r\n" not in buf and len(buf) < _MAX_REQUEST_HEAD:
                     return  # the rest of the header is in the next segment
-                host = _parse_host_header(bytes(self.heads.pop(flow)))
-                if host:
-                    self._bucket(src)["http"].add(host.split(":")[0].lower())
+                host = (_parse_host_header(bytes(self.heads.pop(flow))) or "").split(":")[0].lower()
+                if 0 < len(host) <= _MAX_NAME:
+                    self._add(self._bucket(src)["http"], host)
                     self.named.add((src, dst))
         elif UDP in pkt and _is_public(dst) and pkt[UDP].dport not in (53, 67, 68, 123, 5353):
-            self.contacted.setdefault(src, set()).add(dst)
+            self._add(self.contacted.setdefault(src, set()), dst)
 
     def report(self) -> dict[str, dict]:
         return assemble(self.result, self.contacted, self.resolved, self.named, self.macs)
@@ -201,20 +266,27 @@ def extract_domains(pcap_path: str) -> dict[str, dict]:
     return extractor.report()
 
 
-def assemble(names: dict[str, dict], contacted: dict[str, set], resolved: set[str],
-             named: set[tuple[str, str]], macs: dict[str, str]) -> dict[str, dict]:
+def assemble(names: dict[str, dict], contacted: dict[str, set], resolved: Container[tuple],
+             named: Container[tuple[str, str]], macs: dict[str, str]) -> dict[str, dict]:
     """The per-device report every reader produces, pcap or Zeek.
 
     A device is anything that initiated something: a DNS query, a named
     connection, or a flow to a public address. Servers only answering
     never appear here. A direct IP contact is a public destination the
-    device opened a flow to that no DNS answer handed out and no SNI or
-    Host header named.
+    device opened a flow to that no SNI or Host header of its own named
+    and no DNS answer to the device handed out: an answer to its address,
+    or one its MAC received over the other address family, since a
+    dual-stack device may ask over IPv6 and connect over IPv4. An answer
+    to another address of the same family behind the same MAC does not
+    count: behind a router or an extender, that is another device.
     """
     out = {}
     for ip in set(names) | set(contacted):
         v = names.get(ip, {"dns": (), "http": (), "sni": ()})
-        direct = sorted(d for d in contacted.get(ip, ()) if d not in resolved and (ip, d) not in named)
-        out[ip] = {"mac": macs.get(ip), "dns": sorted(v["dns"]), "http": sorted(v["http"]),
+        mac = macs.get(ip)
+        other_family = (mac, ":" not in ip)
+        direct = sorted(d for d in contacted.get(ip, ())
+                        if (ip, d) not in resolved and (other_family, d) not in resolved and (ip, d) not in named)
+        out[ip] = {"mac": mac, "dns": sorted(v["dns"]), "http": sorted(v["http"]),
                    "sni": sorted(v["sni"]), "direct_ips": direct}
     return out

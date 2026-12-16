@@ -1,15 +1,18 @@
-"""Compare what a device actually contacted (extracted from a real packet
-capture) against what it's declared to be allowed to contact. Same
-three-status discipline as witness's own diff.js: no claim recorded for a
-device is `unverified`, never a silent pass; a domain (or a direct IP)
-outside the declared allow-list is `fail`, named explicitly, not folded
-into a vague "suspicious" bucket.
+"""Compare what a device actually contacted (extracted from real traffic)
+against what it's declared to be allowed to contact. Three statuses: a
+device with no claims is `unverified`, never a silent pass, and so is a
+declared device that never appears in the traffic; a domain (or a direct
+IP) outside the declared allow-list is `fail`, named explicitly, not
+folded into a vague "suspicious" bucket.
 """
 from __future__ import annotations
 
 import ipaddress
 
 PASS, FAIL, UNVERIFIED = "pass", "fail", "unverified"
+# The `--json` report's shape. Fields are only ever added under one version;
+# removing a field or changing what one means is a new version.
+SCHEMA_VERSION = 1
 
 
 def _norm(domain: str) -> str:
@@ -38,7 +41,7 @@ def ip_allowed(ip: str, networks: list) -> bool:
 def check_device(device_id: str, observed: dict, claims: dict | None) -> dict:
     all_observed = sorted({_norm(d) for key in ("dns", "http", "sni") for d in observed.get(key, [])})
     direct = list(observed.get("direct_ips", []))
-    base = {"device_id": device_id, "mac": observed.get("mac"),
+    base = {"device_id": device_id, "mac": observed.get("mac"), "seen": True,
             "observed_domains": all_observed, "direct_ips": direct}
 
     if claims is None:
@@ -68,9 +71,35 @@ def check_device(device_id: str, observed: dict, claims: dict | None) -> dict:
 
 def check_pcap(observed_by_device: dict[str, dict], claims: dict[str, dict]) -> list[dict]:
     """A device's claims are found by its IP, or by its MAC -- so a claims
-    file keyed on MAC addresses survives a DHCP lease change."""
-    results = []
+    file keyed on MAC addresses survives a DHCP lease change. A device
+    whose IP and MAC match two different entries, and a declared device
+    the traffic never shows, are `unverified`: a moved lease, a mistyped
+    id or a capture that missed the device must not read as a clean pass."""
+    results, seen = [], set()
     for dev_id, obs in sorted(observed_by_device.items()):
         mac = (obs.get("mac") or "").lower()
-        results.append(check_device(dev_id, obs, claims.get(dev_id) or (claims.get(mac) if mac else None)))
+        seen.update((dev_id, mac))
+        by_ip, by_mac = claims.get(dev_id), claims.get(mac) if mac else None
+        if by_ip and by_mac:  # two entries claim this device: which applies is not drift's to guess
+            results.append({**check_device(dev_id, obs, None), "detail": (
+                f"its address matches '{by_ip['name']}' and its MAC matches '{by_mac['name']}' in the "
+                "claims file -- a lease that moved? Keep one entry for each device")})
+        else:
+            results.append(check_device(dev_id, obs, by_ip or by_mac))
+    for dev_id in sorted(set(claims) - seen):
+        results.append({
+            "device_id": dev_id, "mac": None, "seen": False, "observed_domains": [], "direct_ips": [],
+            "status": UNVERIFIED,
+            "detail": (f"'{claims[dev_id]['name']}' is declared but never appeared in the traffic -- "
+                       "check its id (IP or MAC) and that the capture covers it"),
+            "unexpected_domains": [], "unexpected_ips": []})
     return results
+
+
+def overall(results: list[dict]) -> str:
+    """One status for a whole run. Any fail is a fail; otherwise anything
+    unverified, or nothing checked at all, is unverified -- never a pass."""
+    statuses = {r["status"] for r in results}
+    if FAIL in statuses:
+        return FAIL
+    return PASS if statuses == {PASS} else UNVERIFIED
