@@ -1,7 +1,8 @@
 """Compare what a device actually contacted (extracted from a real packet
 capture) against what it's declared to be allowed to contact. Same
 three-status discipline as witness's own diff.js: no claim recorded for a
-device is `unverified`, never a silent pass; a domain (or a direct IP)
+device is `unverified`, never a silent pass, and so is a declared device
+that never appears in the traffic; a domain (or a direct IP)
 outside the declared allow-list is `fail`, named explicitly, not folded
 into a vague "suspicious" bucket.
 """
@@ -38,7 +39,7 @@ def ip_allowed(ip: str, networks: list) -> bool:
 def check_device(device_id: str, observed: dict, claims: dict | None) -> dict:
     all_observed = sorted({_norm(d) for key in ("dns", "http", "sni") for d in observed.get(key, [])})
     direct = list(observed.get("direct_ips", []))
-    base = {"device_id": device_id, "mac": observed.get("mac"),
+    base = {"device_id": device_id, "mac": observed.get("mac"), "seen": True,
             "observed_domains": all_observed, "direct_ips": direct}
 
     if claims is None:
@@ -68,9 +69,28 @@ def check_device(device_id: str, observed: dict, claims: dict | None) -> dict:
 
 def check_pcap(observed_by_device: dict[str, dict], claims: dict[str, dict]) -> list[dict]:
     """A device's claims are found by its IP, or by its MAC -- so a claims
-    file keyed on MAC addresses survives a DHCP lease change."""
-    results = []
+    file keyed on MAC addresses survives a DHCP lease change. A declared
+    device the traffic never shows is `unverified`: a mistyped id or a
+    capture that missed the device must not read as a clean pass."""
+    results, seen = [], set()
     for dev_id, obs in sorted(observed_by_device.items()):
         mac = (obs.get("mac") or "").lower()
+        seen.update((dev_id, mac))
         results.append(check_device(dev_id, obs, claims.get(dev_id) or (claims.get(mac) if mac else None)))
+    for dev_id in sorted(set(claims) - seen):
+        results.append({
+            "device_id": dev_id, "mac": None, "seen": False, "observed_domains": [], "direct_ips": [],
+            "status": UNVERIFIED,
+            "detail": (f"'{claims[dev_id]['name']}' is declared but never appeared in the traffic -- "
+                       "check its id (IP or MAC) and that the capture covers it"),
+            "unexpected_domains": [], "unexpected_ips": []})
     return results
+
+
+def overall(results: list[dict]) -> str:
+    """One status for a whole run. Any fail is a fail; otherwise anything
+    unverified, or nothing checked at all, is unverified -- never a pass."""
+    statuses = {r["status"] for r in results}
+    if FAIL in statuses:
+        return FAIL
+    return PASS if statuses == {PASS} else UNVERIFIED

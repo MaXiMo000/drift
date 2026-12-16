@@ -1,24 +1,40 @@
-"""drift check <capture> <claims.yaml> [--json] [--notify ENV_VAR]
+"""drift check <capture> <claims.yaml> [--json] [--allow-unverified] [--notify ENV_VAR]
 drift learn <capture> [--device IP]... [--by-mac]
-drift watch <claims.yaml> [--iface NAME] [--window SECONDS] [--rounds N] [--notify ENV_VAR]
+drift watch <claims.yaml> [--iface NAME] [--window SECONDS] [--rounds N] [--allow-unverified] [--notify ENV_VAR]
 
-<capture> is a .pcap/.pcapng file, or a directory of Zeek logs."""
+<capture> is a .pcap/.pcapng file, or a directory of Zeek logs.
+
+Exit codes: 0 every device passed, 1 a device contacted something it is not
+allowed to, 2 nothing failed but something is unverified (a device with no
+claims, a declared device that never appeared) or drift could not run."""
 from __future__ import annotations
 
 import argparse
 import json
 import os
 import sys
+from typing import NoReturn
 
 import yaml
 
-from .check import FAIL, PASS, UNVERIFIED, check_pcap
+from .check import FAIL, PASS, UNVERIFIED, check_pcap, overall
 from .claims import ClaimsError, load_claims
 from .notify import NotifyError, send
 from .pcap import extract_domains
 from .zeek import ZeekError, extract_zeek
 
 _TAG = {PASS: "OK", FAIL: "XX", UNVERIFIED: "??"}
+_EXIT = {PASS: 0, FAIL: 1, UNVERIFIED: 2}
+
+
+def _die(message: str) -> NoReturn:
+    """Exit 2: drift could not check anything, which is neither a pass nor a fail."""
+    print(f"drift: {message}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def _exit_code(status: str, allow_unverified: bool) -> int:
+    return 0 if status == UNVERIFIED and allow_unverified else _EXIT[status]
 
 
 def _extract(pcap: str) -> dict:
@@ -26,20 +42,20 @@ def _extract(pcap: str) -> dict:
         try:
             return extract_zeek(pcap)
         except (ZeekError, OSError, ValueError) as exc:
-            sys.exit(f"drift: could not read the Zeek logs in {pcap}: {exc}")
+            _die(f"could not read the Zeek logs in {pcap}: {exc}")
     try:
         return extract_domains(pcap)
     except OSError as exc:
-        sys.exit(f"drift: could not read {pcap}: {exc}")
+        _die(f"could not read {pcap}: {exc}")
     except Exception as exc:  # noqa: BLE001 -- scapy's own parse errors vary by malformation
-        sys.exit(f"drift: could not parse {pcap} as a packet capture ({exc})")
+        _die(f"could not parse {pcap} as a packet capture ({exc})")
 
 
 def _check(args) -> int:
     try:
         claims = load_claims(args.claims)
     except ClaimsError as exc:
-        sys.exit(f"drift: {exc}")
+        _die(str(exc))
     results = check_pcap(_extract(args.pcap), claims)
 
     if args.json:
@@ -56,14 +72,15 @@ def _check(args) -> int:
             summary += f", {n_unverified} unverified"
         print(f"\n{summary}")
 
-    if args.notify:
+    code = _exit_code(overall(results), args.allow_unverified)
+    if args.notify and (code or args.notify_on == "always"):
         try:
-            if send(results, args.notify, args.notify_on):
-                print(f"notified ${args.notify}", file=sys.stderr)
+            send(results, args.notify)
+            print(f"notified ${args.notify}", file=sys.stderr)
         except NotifyError as exc:
             print(f"drift: {exc}", file=sys.stderr)
-            return 2
-    return 1 if any(r["status"] == FAIL for r in results) else 0
+            return 1 if code == 1 else 2  # an alert that failed never hides a failed device
+    return code
 
 
 def _learn(args) -> int:
@@ -82,7 +99,7 @@ def _learn(args) -> int:
             entry["allowed_ips"] = obs["direct_ips"]
         devices.append(entry)
     if not devices:
-        sys.exit("drift: no devices in that capture" + (" match --device" if args.device else ""))
+        _die("no devices in that capture" + (" match --device" if args.device else ""))
     print(f"# Learned from {args.pcap}. Review before trusting: anything the device\n"
           f"# was already doing wrong during this capture is now in the allow-list.")
     print(yaml.safe_dump({"devices": devices}, sort_keys=False), end="")
@@ -94,17 +111,17 @@ def _watch(args) -> int:
     try:
         claims = load_claims(args.claims)
     except ClaimsError as exc:
-        sys.exit(f"drift: {exc}")
+        _die(str(exc))
     print(f"drift: watching {args.iface or 'the default interface'}, checking every {args.window:g}s "
           f"against {len(claims)} declared device(s)", file=sys.stderr, flush=True)
     try:
-        found = watch(claims, iface=args.iface, window=args.window, rounds=args.rounds,
-                      notify=args.notify, out=lambda line: print(line, flush=True))
+        status = watch(claims, iface=args.iface, window=args.window, rounds=args.rounds,
+                       notify=args.notify, out=lambda line: print(line, flush=True))
     except CaptureError as exc:
-        sys.exit(f"drift: {exc}")
+        _die(str(exc))
     except KeyboardInterrupt:
-        return 0
-    return 1 if found else 0
+        return 130  # stopped by hand: no verdict either way
+    return _exit_code(status, args.allow_unverified)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -117,10 +134,13 @@ def main(argv: list[str] | None = None) -> int:
                          help="a packet capture (.pcap/.pcapng) or a directory of Zeek logs")
     check_p.add_argument("claims", help="drift-claims.yaml")
     check_p.add_argument("--json", action="store_true", help="print the full report as JSON")
+    check_p.add_argument("--allow-unverified", action="store_true",
+                         help="exit 0 when nothing failed, even if some devices could not be verified")
     check_p.add_argument("--notify", metavar="ENV_VAR",
-                         help="POST the result to the Slack/Discord webhook URL held in this variable")
+                         help="POST a summary to the Slack/Discord webhook URL held in this variable")
     check_p.add_argument("--notify-on", choices=("fail", "always"), default="fail",
-                         help="when to notify (default: fail)")
+                         help="fail: whenever the run does not pass, i.e. exits non-zero (default); "
+                              "always: every run")
     check_p.set_defaults(func=_check)
 
     learn_p = sub.add_parser(
@@ -141,6 +161,8 @@ def main(argv: list[str] | None = None) -> int:
                          help="seconds to capture before each check (default: 300)")
     watch_p.add_argument("--rounds", type=int,
                          help="stop after this many windows (default: run until stopped)")
+    watch_p.add_argument("--allow-unverified", action="store_true",
+                         help="with --rounds, exit 0 when nothing failed, even if some devices could not be verified")
     watch_p.add_argument("--notify", metavar="ENV_VAR",
                          help="POST each new violation to the Slack/Discord webhook URL held in this variable")
     watch_p.set_defaults(func=_watch)

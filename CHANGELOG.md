@@ -3,6 +3,9 @@
 ## Unreleased
 
 - `drift watch`: live capture on a network interface, checked every `--window` seconds, printing and notifying each new violation once. Reads packets with the same code as `drift check`.
+- A declared device that never appears in the traffic is reported as `unverified` (a mistyped MAC or a dead capture no longer passes).
+- Exit codes: `0` every device passed, `1` a device failed, `2` nothing failed but something is unverified or drift could not run. Unverified runs used to exit `0`, and errors `1`. `--allow-unverified` exits `0` when nothing failed. `drift watch --rounds` follows the same codes; Ctrl-C exits 130.
+- `--notify` alerts whenever a run does not pass, not only when a device fails.
 
 ## 0.4.1 - 2026-10-16
 

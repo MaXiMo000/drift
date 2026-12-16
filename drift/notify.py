@@ -1,4 +1,4 @@
-"""One webhook POST when a check fails.
+"""One webhook POST when a check does not pass.
 
 The payload carries `text` (what Slack and Mattermost read) and `content`
 (what Discord reads) with the same summary, plus the structured results
@@ -13,7 +13,7 @@ import os
 import urllib.error
 import urllib.request
 
-from .check import FAIL, UNVERIFIED
+from .check import FAIL, PASS, UNVERIFIED, overall
 
 
 class NotifyError(Exception):
@@ -22,9 +22,13 @@ class NotifyError(Exception):
 
 def summary(results: list[dict]) -> str:
     failed = [r for r in results if r["status"] == FAIL]
-    unverified = sum(r["status"] == UNVERIFIED for r in results)
-    if not failed:
-        line = f"drift PASS: {len(results) - unverified} of {len(results)} device(s) stayed within their claims"
+    unclaimed = sum(r["status"] == UNVERIFIED and r["seen"] for r in results)
+    unseen = sum(not r["seen"] for r in results)
+    status = overall(results)
+    if status == PASS:
+        line = f"drift PASS: all {len(results)} device(s) stayed within their claims"
+    elif status == UNVERIFIED:
+        line = f"drift UNVERIFIED: no device failed, but {unclaimed + unseen} of {len(results)} could not be checked"
     else:
         line = f"drift FAIL: {len(failed)} of {len(results)} device(s) contacted undeclared destinations"
         for r in failed[:5]:
@@ -32,15 +36,14 @@ def summary(results: list[dict]) -> str:
             line += f"\n- {r['device_id']}: {', '.join(where)}"
         if len(failed) > 5:
             line += f"\n- and {len(failed) - 5} more"
-    if unverified:
-        line += f"\n{unverified} device(s) had no claims to check against"
+    if unclaimed:
+        line += f"\n{unclaimed} device(s) had no claims to check against"
+    if unseen:
+        line += f"\n{unseen} declared device(s) never appeared in the traffic"
     return line[:1900]  # Discord's content limit is 2000
 
 
-def send(results: list[dict], env_var: str, when: str = "fail", opener=urllib.request.urlopen) -> bool:
-    """True if a notification went out."""
-    if when == "fail" and not any(r["status"] == FAIL for r in results):
-        return False
+def send(results: list[dict], env_var: str, opener=urllib.request.urlopen) -> None:
     url = os.environ.get(env_var)
     if not url:
         raise NotifyError(f"${env_var} is not set")
@@ -58,4 +61,3 @@ def send(results: list[dict], env_var: str, when: str = "fail", opener=urllib.re
         # The URL itself is never in the message.
         raise NotifyError(f"the webhook in ${env_var} did not accept it: "
                           f"{getattr(exc, 'code', '') or type(exc).__name__}") from None
-    return True

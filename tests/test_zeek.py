@@ -127,10 +127,22 @@ class TestZeek(unittest.TestCase):
 
 class TestNotify(unittest.TestCase):
     RESULTS = [
-        {"device_id": "192.168.1.20", "status": "fail", "unexpected_domains": ["evil.example"],
+        {"device_id": "192.168.1.20", "seen": True, "status": "fail", "unexpected_domains": ["evil.example"],
          "unexpected_ips": ["45.33.32.156"]},
-        {"device_id": "192.168.1.30", "status": "unverified", "unexpected_domains": [], "unexpected_ips": []},
+        {"device_id": "192.168.1.30", "seen": True, "status": "unverified", "unexpected_domains": [],
+         "unexpected_ips": []},
     ]
+    UNSEEN = {"device_id": "aa:bb:cc:dd:ee:ff", "seen": False, "status": "unverified",
+              "unexpected_domains": [], "unexpected_ips": []}
+    PASSED = {"device_id": "192.168.1.40", "seen": True, "status": "pass", "unexpected_domains": [],
+              "unexpected_ips": []}
+
+    def test_the_headline_never_calls_unverified_a_pass(self):
+        self.assertTrue(summary([self.PASSED]).startswith("drift PASS: all 1 device(s)"))
+        text = summary([self.PASSED, self.UNSEEN])
+        self.assertTrue(text.startswith("drift UNVERIFIED: no device failed, but 1 of 2 could not be checked"))
+        self.assertIn("1 declared device(s) never appeared in the traffic", text)
+        self.assertTrue(summary([]).startswith("drift UNVERIFIED"))
 
     def test_a_failure_posts_one_summary_slack_and_discord_both_read(self):
         sent = []
@@ -149,8 +161,7 @@ class TestNotify(unittest.TestCase):
         import os
         os.environ["DRIFT_TEST_HOOK"] = "https://hooks.example/abc"
         try:
-            self.assertTrue(send(self.RESULTS, "DRIFT_TEST_HOOK", opener=opener))
-            self.assertFalse(send(self.RESULTS[1:], "DRIFT_TEST_HOOK", opener=opener))  # nothing failed
+            send(self.RESULTS, "DRIFT_TEST_HOOK", opener=opener)
         finally:
             del os.environ["DRIFT_TEST_HOOK"]
         self.assertEqual(len(sent), 1)

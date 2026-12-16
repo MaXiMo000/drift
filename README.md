@@ -57,10 +57,12 @@ looked up `tracker.example` and sent an HTTP request naming
 
 Every `--window` seconds (default 300) it checks everything seen so far and
 prints only what's new: each violation once, and each device with no
-claims once. `--notify ENV_VAR` posts each new violation to a webhook, as
-`check` does. Evidence builds up across windows, so an address a device
-looked up an hour ago still isn't a "direct IP" contact now. `--rounds N`
-stops after N windows; it exits 1 if it saw any violation.
+claims once, as does each declared device not seen yet. `--notify ENV_VAR`
+posts each new violation to a webhook, as `check` does. Evidence builds up
+across windows, so an address a device looked up an hour ago still isn't
+a "direct IP" contact now. `--rounds N` stops after N windows and exits
+with the same codes as `check` (`--allow-unverified` included); stopped
+with Ctrl-C, it exits 130 and claims nothing.
 
 Capturing needs root or `CAP_NET_RAW` on Linux and Npcap on Windows;
 without them it says so and exits rather than watching nothing.
@@ -115,9 +117,22 @@ Then check a real capture against it:
 drift check capture.pcap claims.yaml
 ```
 
-A device with no entry in `claims.yaml` reads `unverified`, never a
-silent pass. `--json` prints the full report. Exit code `1` if any
-device failed.
+Every device gets one of three results: `pass` (it has claims and stayed
+within them), `fail` (it contacted something outside them, named in the
+report) or `unverified` (drift could not check it). A device in the
+traffic with no entry in `claims.yaml` is unverified, and so is a declared
+device that never appears in the traffic -- a mistyped MAC, or a capture
+taken on the wrong interface. Unverified is never a silent pass.
+`--json` prints the full report.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | every device passed |
+| `1` | a device contacted something it is not allowed to (this wins over unverified) |
+| `2` | nothing failed, but something is unverified, or drift could not run (an unreadable capture, a bad claims file, a webhook that refused the alert); the reason is on stderr |
+
+`--allow-unverified` turns an unverified run into exit `0`; the report
+still says unverified, and a run that could not happen still exits `2`.
 
 **Don't have a claims file yet?** `drift learn` writes one from what a
 capture shows:
@@ -149,8 +164,9 @@ set): 171 devices, about 3,000 DNS names and 1,700 TLS server names, and
 the tab-separated and JSON logs of that traffic give identical results.
 
 **Alerts.** `--notify VAR` posts the result to the Slack or Discord
-webhook URL held in the environment variable `VAR` when a device fails
-(`--notify-on always` for every run). The URL is read from the
+webhook URL held in the environment variable `VAR` whenever the run does
+not pass: a device failed, or something is unverified, so a capture that
+silently stopped still reaches you (`--notify-on always` for every run). The URL is read from the
 environment, never the command line, because it is a credential. Run it
 from cron or a systemd timer after each capture rotation and a new
 destination reaches you as a message.

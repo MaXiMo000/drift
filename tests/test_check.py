@@ -7,7 +7,7 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
 
-from drift.check import FAIL, PASS, UNVERIFIED, check_device, check_pcap
+from drift.check import FAIL, PASS, UNVERIFIED, check_device, check_pcap, overall
 
 
 class TestCheckDevice(unittest.TestCase):
@@ -79,6 +79,39 @@ class TestCheckPcap(unittest.TestCase):
         self.assertEqual([r["device_id"] for r in results], ["10.0.0.1", "10.0.0.2"])
         self.assertEqual(results[0]["status"], PASS)
         self.assertEqual(results[1]["status"], UNVERIFIED)  # 10.0.0.2 has no claims entry
+
+    def test_a_declared_device_the_traffic_never_shows_is_unverified(self):
+        """A mistyped MAC, or a capture taken on the wrong interface, must
+        not read as a clean pass."""
+        observed = {"10.0.0.1": {"mac": "aa:bb:cc:00:00:01", "dns": ["vendor.com"], "http": []}}
+        claims = {"10.0.0.1": {"name": "bulb", "allowed_domains": ["vendor.com"]},
+                  "aa:bb:cc:00:00:99": {"name": "camera", "allowed_domains": []}}
+        results = check_pcap(observed, claims)
+        self.assertEqual([(r["device_id"], r["seen"], r["status"]) for r in results],
+                         [("10.0.0.1", True, PASS), ("aa:bb:cc:00:00:99", False, UNVERIFIED)])
+        self.assertIn("'camera' is declared but never appeared", results[1]["detail"])
+
+    def test_a_device_seen_by_ip_counts_for_its_mac_entry_too(self):
+        observed = {"10.0.0.1": {"mac": "aa:bb:cc:00:00:01", "dns": [], "http": []}}
+        claims = {"10.0.0.1": {"name": "bulb", "allowed_domains": []},
+                  "aa:bb:cc:00:00:01": {"name": "bulb", "allowed_domains": []}}
+        self.assertEqual([r["device_id"] for r in check_pcap(observed, claims)], ["10.0.0.1"])
+
+    def test_nothing_observed_reports_every_declared_device(self):
+        claims = {"10.0.0.1": {"name": "a", "allowed_domains": []}, "10.0.0.2": {"name": "b", "allowed_domains": []}}
+        self.assertEqual([r["status"] for r in check_pcap({}, claims)], [UNVERIFIED, UNVERIFIED])
+
+
+class TestOverall(unittest.TestCase):
+    def test_fail_outranks_unverified_which_outranks_pass(self):
+        def results(*statuses):
+            return [{"status": s} for s in statuses]
+        self.assertEqual(overall(results(PASS, PASS)), PASS)
+        self.assertEqual(overall(results(PASS, UNVERIFIED)), UNVERIFIED)
+        self.assertEqual(overall(results(UNVERIFIED, FAIL, PASS)), FAIL)
+
+    def test_nothing_checked_is_unverified_never_a_pass(self):
+        self.assertEqual(overall([]), UNVERIFIED)
 
 
 if __name__ == "__main__":
