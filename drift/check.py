@@ -1,10 +1,9 @@
-"""Compare what a device actually contacted (extracted from a real packet
-capture) against what it's declared to be allowed to contact. Same
-three-status discipline as witness's own diff.js: no claim recorded for a
-device is `unverified`, never a silent pass, and so is a declared device
-that never appears in the traffic; a domain (or a direct IP)
-outside the declared allow-list is `fail`, named explicitly, not folded
-into a vague "suspicious" bucket.
+"""Compare what a device actually contacted (extracted from real traffic)
+against what it's declared to be allowed to contact. Three statuses: a
+device with no claims is `unverified`, never a silent pass, and so is a
+declared device that never appears in the traffic; a domain (or a direct
+IP) outside the declared allow-list is `fail`, named explicitly, not
+folded into a vague "suspicious" bucket.
 """
 from __future__ import annotations
 

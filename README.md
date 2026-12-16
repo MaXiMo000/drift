@@ -3,81 +3,29 @@
 [![ci](https://github.com/MaXiMo000/drift/actions/workflows/ci.yml/badge.svg)](https://github.com/MaXiMo000/drift/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/drift-evidence)](https://pypi.org/project/drift-evidence/)
 
-**Does a device's real network traffic match what it's declared to be
-allowed to contact? Checked against a real packet capture.**
+**Does each device on your network contact only what it's allowed to?**
+drift reads what every device actually contacted, from a packet capture,
+Zeek logs or live traffic, and checks it against a declared allow-list or
+the maker's own RFC 8520 MUD file.
 
 <p align="center"><img src="https://raw.githubusercontent.com/MaXiMo000/drift/main/docs/demo.svg" alt="drift reporting that a device contacted a domain outside its allow-list" width="100%"></p>
 
-[`witness`](https://github.com/MaXiMo000/witness) checks a website's own
-traffic against its declared privacy claims, from inside a browser.
-`drift` is the same idea pushed past that ceiling: a device on your own
-network — anything, not just something with a browser in it — checked
-against a declared allow-list by reading what it actually sent, from a
-packet capture.
-
 ```
-$ drift check http.cap claims.yaml
-[XX] 145.254.160.237: 'test workstation' contacted domain(s) outside its declared allow-list: pagead2.googlesyndication.com
-
-0/1 pass, 1 fail
+pip install drift-evidence
+drift check capture.pcap claims.yaml
 ```
 
-(Real output — see "Tested against real traffic" below for what capture
-this is and why.)
+Each device gets one of three results: `pass`, `fail` (with every
+undeclared destination named) or `unverified`. Unverified is never a
+pass: a device with no claims, a declared device that never appears, or
+an empty capture exits `2`, not `0`.
 
-## What is verified
-
-drift works on captures, Zeek logs, and live on a network interface
-(`drift watch`, below). The live path reads packets with exactly the same
-code as a capture file, and is tested in CI by capturing real loopback
-traffic as root.
-
-The analysis core -- reading a
-`.pcap`/`.pcapng` file, working out what each device contacted (DNS
-lookups, TLS SNI, HTTP `Host:` headers, and IPs it reached without
-naming), and checking that against a declared allow-list or the
-manufacturer's own MUD file. That core doesn't care whether the capture
-came from a live Pi tap, a router's own packet-capture feature, or a file
-someone handed you -- a `.pcap` file is a `.pcap` file.
-
-## Watch live
-
-On a machine that sees the traffic (a Raspberry Pi on a mirror port, a
-Linux router, the host itself):
-
-```
-$ sudo drift watch claims.yaml --iface eth0
-drift: watching eth0, checking every 300s against 1 declared device(s)
-08:28:06 [XX] 127.0.0.1: contacted telemetry.example, tracker.example, outside its declared allow-list
-```
-
-(Real output, from the CI check: a device allowed only `allowed.example`
-looked up `tracker.example` and sent an HTTP request naming
-`telemetry.example`.)
-
-Every `--window` seconds (default 300) it checks that window's traffic and
-prints only what's new: each violation once, each device with no claims
-once, and each declared device not seen yet once. `--notify ENV_VAR` posts
-each new violation to a webhook, as `check` does. `--rounds N` stops after
-N windows and exits with the same codes as `check` (`--allow-unverified`
-included); stopped with Ctrl-C, it exits 130 and claims nothing.
-
-Memory stays flat however long it runs. Each window's evidence is dropped
-once it has been checked, and a window busy enough to gather 50,000
-pieces of it is checked early instead of growing. What each device looked
-up and named is kept across windows, the most recent 50,000 of each, so an
-address a device looked up an hour ago still isn't a "direct IP" contact
-now.
-
-Capturing needs root or `CAP_NET_RAW` on Linux and Npcap on Windows;
-without them it says so and exits rather than watching nothing.
-
-## Scope
-
-Same discipline as `witness`: this is for checking traffic *you* captured
-on a network *you* own, against claims *you* declared. It has no notion
-of any real device manufacturer's actual claims and ships with no data
-about any real product.
+**Limits.** drift reads DNS lookups, TLS server names, HTTP `Host:`
+headers and connections to addresses a device never looked up, without
+decrypting anything. It can't see names inside QUIC, Encrypted Client
+Hello or DNS-over-HTTPS (those show up as direct-IP contacts or a
+provider's public name), or traffic it isn't given. More under
+[What this does NOT do](#what-this-does-not-do).
 
 ## Install
 
@@ -180,6 +128,39 @@ the command line, because it is a credential, and must be `https://` (or
 plain `http://` to the same machine). Run it from cron or a systemd timer
 after each capture rotation and a new destination reaches you as a
 message.
+
+## Watch live
+
+On a machine that sees the traffic (a Raspberry Pi on a mirror port, a
+Linux router, the host itself):
+
+```
+$ sudo drift watch claims.yaml --iface eth0
+drift: watching eth0, checking every 300s against 1 declared device(s)
+08:28:06 [XX] 127.0.0.1: contacted telemetry.example, tracker.example, outside its declared allow-list
+```
+
+(Real output, from the CI check: a device allowed only `allowed.example`
+looked up `tracker.example` and sent an HTTP request naming
+`telemetry.example`.) The live path reads packets with the same code as a
+capture file, and CI runs it as root on real loopback traffic.
+
+Every `--window` seconds (default 300) it checks that window's traffic and
+prints only what's new: each violation once, each device with no claims
+once, and each declared device not seen yet once. `--notify ENV_VAR` posts
+each new violation to a webhook, as `check` does. `--rounds N` stops after
+N windows and exits with the same codes as `check` (`--allow-unverified`
+included); stopped with Ctrl-C, it exits 130 and claims nothing.
+
+Memory stays flat however long it runs. Each window's evidence is dropped
+once it has been checked, and a window busy enough to gather 50,000
+pieces of it is checked early instead of growing. What each device looked
+up and named is kept across windows, the most recent 50,000 of each, so an
+address a device looked up an hour ago still isn't a "direct IP" contact
+now.
+
+Capturing needs root or `CAP_NET_RAW` on Linux and Npcap on Windows;
+without them it says so and exits rather than watching nothing.
 
 ## Scripting: exit codes and JSON
 
@@ -319,9 +300,17 @@ capture only what you mean to, and treat the report as covering
 everyone who was on the network at the time, not just the device named
 in your claims file.
 
+## Scope
+
+This is for checking traffic *you* captured on a network *you* own,
+against claims *you* declared. It has no notion of any real device
+manufacturer's actual claims and ships with no data about any real
+product.
+
 ## Tested against real traffic, not synthetic fixtures
 
-`tests/fixtures/http.cap` is a real capture downloaded from
+The demo at the top is real output. `tests/fixtures/http.cap` is a real
+capture downloaded from
 [Wireshark's own official sample-captures page](https://wiki.wireshark.org/SampleCaptures)
 (see `tests/fixtures/PROVENANCE.md`) — 2004-era traffic of a client
 requesting a page from `www.ethereal.com` (Wireshark's former name)
@@ -366,5 +355,30 @@ python tests/test_soak.py      # drift watch's memory over 24,000 packets that n
 (through Python's `ssl` module), split across two TCP segments inside a
 capture generated with scapy -- a real device's traffic can't be
 committed to a public repo, but the bytes being parsed are real.
+
+## Project layout
+
+```
+drift/
+  cli.py       the drift command: check, learn, watch; exit codes and --json
+  pcap.py      packets (a capture file or a live interface) -> what each device contacted
+  zeek.py      the same from Zeek's dns, ssl, http and conn logs
+  claims.py    claims.yaml and RFC 8520 MUD files
+  check.py     pass, fail or unverified for each device
+  watch.py     drift watch: the check on a live interface, window by window
+  notify.py    the webhook summary
+tests/         a unittest file per area (see Tests); test_soak.py is watch's memory soak
+  fixtures/    http.cap, from Wireshark's sample captures (see PROVENANCE.md)
+docs/demo.svg  the demo at the top of this page
+```
+
+## Related
+
+- [witness](https://github.com/MaXiMo000/witness) checks a website's own
+  traffic against its declared privacy claims, from inside a browser;
+  drift does the same for any device on a network you own.
+- [invariant](https://github.com/MaXiMo000/invariant) runs checks like
+  this one as a suite under the same pass / fail / unverified rule; see
+  [Scripting](#scripting-exit-codes-and-json).
 
 MIT licensed.
