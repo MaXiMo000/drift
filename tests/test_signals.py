@@ -162,6 +162,27 @@ class TestCapture(unittest.TestCase):
         self.assertIn(DEVICE_MAC, out.getvalue())
 
 
+class TestOverlongNames(unittest.TestCase):
+    def test_a_name_longer_than_dns_allows_names_nothing(self):
+        """Over 253 characters, a "name" is no destination; the address it
+        was sent to is still checked, as a direct contact."""
+        from scapy.all import DNS, DNSQR, IP, TCP, UDP, Ether, Raw, wrpcap
+        overlong = ".".join(["a" * 60] * 5) + ".example"
+        eth = Ether(src=DEVICE_MAC, dst="11:22:33:44:55:66")
+        with tempfile.TemporaryDirectory() as d:
+            path = str(pathlib.Path(d) / "c.pcap")
+            wrpcap(path, [
+                eth / IP(src=DEVICE_IP, dst="192.168.1.1") / UDP(sport=5353, dport=53)
+                / DNS(id=1, qr=0, qd=DNSQR(qname=overlong)),
+                eth / IP(src=DEVICE_IP, dst=HARDCODED_IP) / TCP(sport=50005, dport=80, flags="S"),
+                eth / IP(src=DEVICE_IP, dst=HARDCODED_IP) / TCP(sport=50005, dport=80, flags="PA")
+                / Raw(b"GET / HTTP/1.1\r\nHost: " + overlong.encode() + b"\r\n\r\n"),
+            ])
+            device = extract_domains(path)[DEVICE_IP]
+        self.assertGreater(len(overlong), 253)
+        self.assertEqual((device["dns"], device["http"], device["direct_ips"]), ([], [], [HARDCODED_IP]))
+
+
 class TestLookupsArePerDevice(unittest.TestCase):
     """One device's DNS answer must not hide another device's hardcoded-IP
     contact with the same address."""

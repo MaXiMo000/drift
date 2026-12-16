@@ -114,6 +114,18 @@ class TestZeek(unittest.TestCase):
         self.assertEqual(observed[CAM]["direct_ips"], [])
         self.assertEqual(observed[LAPTOP]["direct_ips"], ["93.184.215.10"])
 
+    def test_a_name_longer_than_dns_allows_names_nothing(self):
+        logs = pathlib.Path(self.tmp.name) / "overlong"
+        logs.mkdir()
+        overlong = ".".join(["a" * 60] * 5) + ".example"
+        (logs / "dns.json").write_text(json.dumps({"id.orig_h": CAM, "query": overlong}) + "\n")
+        (logs / "ssl.json").write_text(json.dumps(
+            {"id.orig_h": CAM, "id.resp_h": "93.184.215.10", "server_name": overlong}) + "\n")
+        (logs / "conn.json").write_text(json.dumps(
+            {"id.orig_h": CAM, "id.resp_h": "93.184.215.10", "id.resp_p": 443, "proto": "tcp"}) + "\n")
+        cam = extract_zeek(logs)[CAM]
+        self.assertEqual((cam["dns"], cam["sni"], cam["direct_ips"]), ([], [], ["93.184.215.10"]))
+
     def test_an_empty_folder_is_an_error_not_a_clean_network(self):
         empty = pathlib.Path(self.tmp.name) / "empty"
         empty.mkdir()

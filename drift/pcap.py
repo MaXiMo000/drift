@@ -83,6 +83,9 @@ _MAX_REQUEST_HEAD = 8 * 1024
 # address is -- often its own), multicast DNS on the local link, and the
 # resolver's search-domain retries ("digg.com.localdomain").
 _NOT_A_DESTINATION = (".in-addr.arpa", ".ip6.arpa", ".local", ".localdomain")
+# The longest a DNS name can be. Anything longer names no destination, and
+# keeping it would let a single entry of the watch's bounded state be KBs.
+_MAX_NAME = 253
 
 
 # Flows a live capture never sees finish (a ClientHello whose rest was
@@ -194,7 +197,7 @@ class Extractor:
                 if isinstance(qname, bytes):
                     qname = qname.decode("ascii", errors="replace")
                 qname = qname.rstrip(".").lower()
-                if not qname.endswith(_NOT_A_DESTINATION):
+                if len(qname) <= _MAX_NAME and not qname.endswith(_NOT_A_DESTINATION):
                     self._add(self._bucket(src)["dns"], qname)
             elif dns.qr == 1:
                 # Owned by the address it was sent to and, where the frame has a
@@ -225,7 +228,7 @@ class Extractor:
                     # In-order reassembly only, no retransmit or
                     # out-of-order handling; enough for a ClientHello.
                     sni = parse_client_hello_sni(bytes(self.hellos.pop(flow)))
-                    if sni:
+                    if sni and len(sni) <= _MAX_NAME:
                         self._add(self._bucket(src)["sni"], sni)
                         self.named.add((src, dst))
                 return
@@ -235,9 +238,9 @@ class Extractor:
                 buf += data
                 if b"\r\n\r\n" not in buf and len(buf) < _MAX_REQUEST_HEAD:
                     return  # the rest of the header is in the next segment
-                host = _parse_host_header(bytes(self.heads.pop(flow)))
-                if host:
-                    self._add(self._bucket(src)["http"], host.split(":")[0].lower())
+                host = (_parse_host_header(bytes(self.heads.pop(flow))) or "").split(":")[0].lower()
+                if 0 < len(host) <= _MAX_NAME:
+                    self._add(self._bucket(src)["http"], host)
                     self.named.add((src, dst))
         elif UDP in pkt and _is_public(dst) and pkt[UDP].dport not in (53, 67, 68, 123, 5353):
             self._add(self.contacted.setdefault(src, set()), dst)

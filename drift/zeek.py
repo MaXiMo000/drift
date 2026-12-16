@@ -21,7 +21,7 @@ import json
 import pathlib
 from collections.abc import Iterator
 
-from .pcap import _NOT_A_DESTINATION, _is_public, assemble
+from .pcap import _MAX_NAME, _NOT_A_DESTINATION, _is_public, assemble
 
 LOGS = ("dns", "ssl", "http", "conn")
 _NOT_DIRECT_UDP = (53, 67, 68, 123, 5353)  # the same ports the pcap reader skips
@@ -113,7 +113,7 @@ def extract_zeek(directory: str | pathlib.Path) -> dict[str, dict]:
 
     for r in records("dns"):
         src, query = r.get("id.orig_h"), str(r.get("query") or "").rstrip(".").lower()
-        if src and query and not query.endswith(_NOT_A_DESTINATION):
+        if src and 0 < len(query) <= _MAX_NAME and not query.endswith(_NOT_A_DESTINATION):
             bucket(src)["dns"].add(query)
         if src:  # dns.log has no MACs: an answer counts for the address that asked
             resolved.update((src, a) for a in _as_list(r.get("answers")) if _is_ip(a))
@@ -121,10 +121,10 @@ def extract_zeek(directory: str | pathlib.Path) -> dict[str, dict]:
     for log, key, signal in (("ssl", "server_name", "sni"), ("http", "host", "http")):
         for r in records(log):
             src, dst, value = r.get("id.orig_h"), r.get("id.resp_h"), r.get(key)
-            if src and value:
-                host = str(value).rstrip(".").lower()
-                if signal == "http":
-                    host = host.split(":")[0]
+            host = str(value or "").rstrip(".").lower()
+            if signal == "http":
+                host = host.split(":")[0]
+            if src and 0 < len(host) <= _MAX_NAME:
                 bucket(src)[signal].add(host)
                 named.add((src, dst))
 

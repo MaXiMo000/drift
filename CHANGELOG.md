@@ -19,6 +19,7 @@
 - A device whose IP and MAC match two different claims entries is `unverified`, instead of being checked against the IP's entry alone.
 - The webhook URL's host is parsed, so `http://localhost.evil.example` is no longer taken for localhost.
 - Unfinished TLS and HTTP flows are dropped oldest-first past 1,024 instead of all at once.
+- A name longer than 253 characters (the DNS maximum) is ignored in every reader; the address it was sent to is still checked as a direct contact.
 - Docs: Encrypted Client Hello is listed among the limits, and the README opens with the pitch, the demo, one command and the limits.
 
 ## 0.4.1 - 2026-10-16
