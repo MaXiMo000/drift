@@ -2,8 +2,8 @@
 # "drift" was already taken on PyPI. The installed command stays the short name -- python-dateutil
 # installs `dateutil`, this installs `drift`.
 name = "drift-evidence"
-version = "0.4.1"
-description = "Does a device's real network traffic match what it's declared to be allowed to contact? Checked against a real packet capture."
+version = "0.5.0"
+description = "Does each device on your network contact only what it's allowed to? Checked from a packet capture, Zeek logs or live traffic."
 requires-python = ">=3.10"
 readme = "README.md"
 license = "MIT"
