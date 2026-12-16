@@ -128,13 +128,14 @@ report) or `unverified` (drift could not check it). A device in the
 traffic with no entry in `claims.yaml` is unverified, and so is a declared
 device that never appears in the traffic -- a mistyped MAC, or a capture
 taken on the wrong interface. Unverified is never a silent pass.
-`--json` prints the full report.
+`--json` prints the full report in a stable shape (see
+[Scripting](#scripting-exit-codes-and-json)).
 
 | Exit code | Meaning |
 |---|---|
 | `0` | every device passed |
 | `1` | a device contacted something it is not allowed to (this wins over unverified) |
-| `2` | nothing failed, but something is unverified, or drift could not run (an unreadable capture, a bad claims file, a webhook that refused the alert); the reason is on stderr |
+| `2` | nothing failed, but something is unverified, or drift could not run (an unreadable capture, a bad claims file, a webhook that refused the alert, a crash); the reason is on stderr |
 
 `--allow-unverified` turns an unverified run into exit `0`; the report
 still says unverified, and a run that could not happen still exits `2`.
@@ -179,6 +180,62 @@ the command line, because it is a credential, and must be `https://` (or
 plain `http://` to the same machine). Run it from cron or a systemd timer
 after each capture rotation and a new destination reaches you as a
 message.
+
+## Scripting: exit codes and JSON
+
+`drift check --json` is made to be wrapped, by
+[invariant](https://github.com/MaXiMo000/invariant) or any script: the
+exit code is the verdict and stdout is the evidence.
+
+```python
+proc = subprocess.run(["drift", "check", capture, claims, "--json"], capture_output=True, text=True)
+status = {0: "pass", 1: "fail"}.get(proc.returncode, "unverified")  # 2: unverified, or could not run
+report = json.loads(proc.stdout) if proc.stdout else None            # None: could not run, see stderr
+```
+
+The report for the capture at the top of this page:
+
+```json
+{
+  "schema_version": 1,
+  "status": "fail",
+  "results": [
+    {
+      "device_id": "145.254.160.237",
+      "mac": "00:00:01:00:00:00",
+      "seen": true,
+      "observed_domains": ["pagead2.googlesyndication.com", "www.ethereal.com"],
+      "direct_ips": [],
+      "status": "fail",
+      "detail": "'test workstation' contacted domain(s) outside its declared allow-list: pagead2.googlesyndication.com",
+      "unexpected_domains": ["pagead2.googlesyndication.com"],
+      "unexpected_ips": []
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `schema_version` | `1`. Fields are only ever added under one version; removing one or changing what it means is a new version. |
+| `status` | the whole run: `fail` if any device failed, else `unverified` if any device is unverified or nothing was checked, else `pass`. `--allow-unverified` changes the exit code, never this. |
+| `results` | one entry per device seen in the traffic, then one per declared device never seen, each group sorted by `device_id` |
+
+Each entry in `results`:
+
+| Field | Meaning |
+|---|---|
+| `device_id` | the source IP, or for a declared device never seen, its id in the claims file (an IP or a MAC) |
+| `mac` | the MAC address seen sending from that IP, or `null` |
+| `seen` | `false` only for a declared device that never appeared |
+| `status` | `pass`, `fail` or `unverified` |
+| `detail` | one sentence for people; parse the other fields instead |
+| `observed_domains` | every name the device looked up or used (DNS, SNI, `Host:`), sorted |
+| `direct_ips` | public addresses it contacted without looking up or naming them, sorted |
+| `unexpected_domains`, `unexpected_ips` | the ones outside its claims; non-empty only on `fail` |
+
+When drift could not run, stdout is empty, the reason is on stderr and the
+exit code is `2`. `tests/test_cli.py` pins every field above.
 
 ## How domains are actually extracted
 

@@ -11,6 +11,9 @@ from __future__ import annotations
 import ipaddress
 
 PASS, FAIL, UNVERIFIED = "pass", "fail", "unverified"
+# The `--json` report's shape. Fields are only ever added under one version;
+# removing a field or changing what one means is a new version.
+SCHEMA_VERSION = 1
 
 
 def _norm(domain: str) -> str:

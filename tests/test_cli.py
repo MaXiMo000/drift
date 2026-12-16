@@ -136,15 +136,67 @@ class TestCli(unittest.TestCase):
         code, _, _ = run("check", "/no/such/file.pcap", str(self.claims_path), "--allow-unverified")
         self.assertEqual(code, 2)
 
-    def test_json_flag_prints_the_full_report(self):
-        self.claims_path.write_text(
-            "devices:\n  - id: '145.254.160.237'\n    allowed_domains: [www.ethereal.com]\n"
-        )
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            main(["check", FIXTURE, str(self.claims_path), "--json"])
-        report = json.loads(buf.getvalue())
-        self.assertEqual(report[0]["status"], "fail")
+
+
+class TestJsonContract(unittest.TestCase):
+    """`--json` is what other tools (invariant, CI scripts) parse: its shape
+    is pinned here, field by field. Adding a field is fine; removing or
+    renaming one must bump schema_version and this test."""
+
+    RESULT_FIELDS = {"device_id": str, "mac": (str, type(None)), "seen": bool, "status": str, "detail": str,
+                     "observed_domains": list, "direct_ips": list, "unexpected_domains": list,
+                     "unexpected_ips": list}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.claims = pathlib.Path(self.tmp.name) / "claims.yaml"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def report(self, claims_text, *flags):
+        self.claims.write_text(claims_text)
+        code, out, err = run("check", FIXTURE, str(self.claims), "--json", *flags)
+        return code, json.loads(out), err
+
+    def test_the_report_shape(self):
+        code, report, _ = self.report(
+            f"devices:\n  - id: '{DEVICE}'\n    allowed_domains: [www.ethereal.com]\n"
+            "  - id: 'aa:bb:cc:dd:ee:f0'\n    allowed_domains: []\n")
+        self.assertEqual(code, 1)
+        self.assertEqual(set(report), {"schema_version", "status", "results"})
+        self.assertEqual((report["schema_version"], report["status"]), (1, "fail"))
+        for r in report["results"]:
+            self.assertEqual(set(r), set(self.RESULT_FIELDS))
+            for field, kind in self.RESULT_FIELDS.items():
+                self.assertIsInstance(r[field], kind, field)
+            self.assertIn(r["status"], ("pass", "fail", "unverified"))
+        seen, unseen = report["results"]
+        self.assertEqual((seen["device_id"], seen["mac"], seen["seen"], seen["status"]),
+                         (DEVICE, "00:00:01:00:00:00", True, "fail"))
+        self.assertEqual(seen["unexpected_domains"], ["pagead2.googlesyndication.com"])
+        self.assertEqual((unseen["device_id"], unseen["mac"], unseen["seen"], unseen["status"]),
+                         ("aa:bb:cc:dd:ee:f0", None, False, "unverified"))
+
+    def test_allow_unverified_changes_the_exit_code_never_the_report(self):
+        claims = "devices:\n  - id: '10.0.0.99'\n    allowed_domains: []\n"
+        code, report, _ = self.report(claims)
+        self.assertEqual((code, report["status"]), (2, "unverified"))
+        code, report, _ = self.report(claims, "--allow-unverified")
+        self.assertEqual((code, report["status"]), (0, "unverified"))
+
+    def test_a_crash_exits_2_never_1(self):
+        self.claims.write_text(f"devices:\n  - id: '{DEVICE}'\n")
+        with mock.patch("drift.cli.check_pcap", side_effect=RuntimeError("boom")):
+            code, out, err = run("check", FIXTURE, str(self.claims), "--json")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("RuntimeError: boom", err)
+
+    def test_a_run_that_could_not_happen_prints_no_report(self):
+        self.claims.write_text("devices:\n  - id: x\n")
+        code, out, err = run("check", "/no/such/file.pcap", str(self.claims), "--json")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("drift: could not read", err)
 
 
 class TestNotifyWhen(unittest.TestCase):

@@ -13,11 +13,12 @@ import argparse
 import json
 import os
 import sys
+import traceback
 from typing import NoReturn
 
 import yaml
 
-from .check import FAIL, PASS, UNVERIFIED, check_pcap, overall
+from .check import FAIL, PASS, SCHEMA_VERSION, UNVERIFIED, check_pcap, overall
 from .claims import ClaimsError, load_claims
 from .notify import NotifyError, send
 from .pcap import extract_domains
@@ -57,9 +58,10 @@ def _check(args) -> int:
     except ClaimsError as exc:
         _die(str(exc))
     results = check_pcap(_extract(args.pcap), claims)
+    status = overall(results)
 
     if args.json:
-        print(json.dumps(results, indent=2))
+        print(json.dumps({"schema_version": SCHEMA_VERSION, "status": status, "results": results}, indent=2))
     else:
         for r in results:
             print(f"[{_TAG[r['status']]}] {r['device_id']}: {r['detail']}")
@@ -72,7 +74,7 @@ def _check(args) -> int:
             summary += f", {n_unverified} unverified"
         print(f"\n{summary}")
 
-    code = _exit_code(overall(results), args.allow_unverified)
+    code = _exit_code(status, args.allow_unverified)
     if args.notify and (code or args.notify_on == "always"):
         try:
             send(results, args.notify)
@@ -133,7 +135,8 @@ def main(argv: list[str] | None = None) -> int:
     check_p.add_argument("pcap", metavar="capture",
                          help="a packet capture (.pcap/.pcapng) or a directory of Zeek logs")
     check_p.add_argument("claims", help="drift-claims.yaml")
-    check_p.add_argument("--json", action="store_true", help="print the full report as JSON")
+    check_p.add_argument("--json", action="store_true",
+                         help="print the full report as JSON (schema_version 1, see the README)")
     check_p.add_argument("--allow-unverified", action="store_true",
                          help="exit 0 when nothing failed, even if some devices could not be verified")
     check_p.add_argument("--notify", metavar="ENV_VAR",
@@ -168,7 +171,11 @@ def main(argv: list[str] | None = None) -> int:
     watch_p.set_defaults(func=_watch)
 
     args = parser.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except Exception:  # noqa: BLE001 -- a crash is no verdict: exit 2, so 1 only ever means a device failed
+        traceback.print_exc()
+        return 2
 
 
 if __name__ == "__main__":

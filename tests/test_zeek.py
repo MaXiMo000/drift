@@ -130,7 +130,7 @@ class TestZeek(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = main(["check", str(self.tsv), str(claims), "--json"])
-        results = {r["device_id"]: r for r in json.loads(out.getvalue())}
+        results = {r["device_id"]: r for r in json.loads(out.getvalue())["results"]}
         self.assertEqual(code, 1)
         self.assertEqual(results[CAM]["unexpected_ips"], ["45.33.32.156"])
         self.assertEqual(results[LAPTOP]["status"], "unverified")
