@@ -55,14 +55,19 @@ drift: watching eth0, checking every 300s against 1 declared device(s)
 looked up `tracker.example` and sent an HTTP request naming
 `telemetry.example`.)
 
-Every `--window` seconds (default 300) it checks everything seen so far and
-prints only what's new: each violation once, and each device with no
-claims once, as does each declared device not seen yet. `--notify ENV_VAR`
-posts each new violation to a webhook, as `check` does. Evidence builds up
-across windows, so an address a device looked up an hour ago still isn't
-a "direct IP" contact now. `--rounds N` stops after N windows and exits
-with the same codes as `check` (`--allow-unverified` included); stopped
-with Ctrl-C, it exits 130 and claims nothing.
+Every `--window` seconds (default 300) it checks that window's traffic and
+prints only what's new: each violation once, each device with no claims
+once, and each declared device not seen yet once. `--notify ENV_VAR` posts
+each new violation to a webhook, as `check` does. `--rounds N` stops after
+N windows and exits with the same codes as `check` (`--allow-unverified`
+included); stopped with Ctrl-C, it exits 130 and claims nothing.
+
+Memory stays flat however long it runs. Each window's evidence is dropped
+once it has been checked, and a window busy enough to gather 50,000
+pieces of it is checked early instead of growing. What each device looked
+up and named is kept across windows, the most recent 50,000 of each, so an
+address a device looked up an hour ago still isn't a "direct IP" contact
+now.
 
 Capturing needs root or `CAP_NET_RAW` on Linux and Npcap on Windows;
 without them it says so and exits rather than watching nothing.
@@ -297,6 +302,7 @@ python tests/test_cli.py       # the real CLI entry point, against the real fixt
 python tests/test_zeek.py      # Zeek logs, both formats
 python tests/test_notify.py    # webhook alerts: summary only, URL checks
 python tests/test_watch.py     # drift watch, replayed through a stand-in for sniff()
+python tests/test_soak.py      # drift watch's memory over 24,000 packets that never repeat
 ```
 
 `test_signals.py` uses a real ClientHello produced by the local OpenSSL

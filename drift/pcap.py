@@ -27,6 +27,8 @@ resolved that address via plain DNS first.
 from __future__ import annotations
 
 import ipaddress
+from collections import OrderedDict
+from collections.abc import Container
 
 
 def _parse_host_header(data: bytes) -> str | None:
@@ -83,34 +85,92 @@ _MAX_REQUEST_HEAD = 8 * 1024
 _NOT_A_DESTINATION = (".in-addr.arpa", ".ip6.arpa", ".local", ".localdomain")
 
 
-# Partial flows a long live capture never sees finish (a ClientHello whose
-# rest was dropped) would otherwise pile up forever.
-# ponytail: cleared wholesale past this many; per-flow expiry if it ever matters.
-_MAX_PENDING_FLOWS = 4096
+# Flows a live capture never sees finish (a ClientHello whose rest was
+# dropped) are capped: past this many, the oldest unfinished one is dropped.
+_MAX_PENDING_FLOWS = 1024
+
+
+class Recent:
+    """A set that keeps only its `limit` most recently added items, dropping
+    the oldest first."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self._items: OrderedDict = OrderedDict()
+
+    def add(self, item) -> None:
+        self._items[item] = None
+        self._items.move_to_end(item)
+        if len(self._items) > self.limit:
+            self._items.popitem(last=False)
+
+    def update(self, items) -> None:
+        for item in items:
+            self.add(item)
+
+    def __contains__(self, item) -> bool:
+        return item in self._items
+
+    def __len__(self) -> int:
+        return len(self._items)
 
 
 class Extractor:
     """Reads packets one at a time and keeps what each device contacted.
-    `extract_domains` feeds it a capture file; `drift watch` feeds it a live
-    interface, so both read packets with the same code."""
+    `extract_domains` feeds it a capture file and keeps everything. `drift
+    watch` feeds it a live interface with a `limit`: it checks the evidence
+    when a window ends or once `full()`, then calls `forget()`, so memory
+    stays bounded however long it runs."""
 
-    def __init__(self):
+    def __init__(self, limit: int | None = None):
         from scapy.layers.dns import DNS  # imported here, not at module load, so
         from scapy.layers.inet import IP, TCP, UDP  # importing drift.claims/drift.check
         from scapy.layers.inet6 import IPv6  # never requires scapy at all
         from scapy.layers.l2 import Ether
         from scapy.packet import Raw
         self._layers = (DNS, IP, TCP, UDP, IPv6, Ether, Raw)
-        self.result: dict[str, dict] = {}
-        self.resolved: set[tuple[str, str]] = set()  # (device IP or MAC, address) for each DNS answer
-        self.named: set[tuple[str, str]] = set()  # (device, dst) pairs that carried an SNI/Host name
+        self.limit = limit
+        # Evidence, until forget(); `size` counts its entries.
+        self.result: dict[str, dict] = {}         # device -> the names it looked up or used
         self.contacted: dict[str, set[str]] = {}  # device -> public destinations it opened a flow to
-        self.hellos: dict[tuple, bytearray] = {}  # TCP flow -> ClientHello bytes being reassembled
-        self.heads: dict[tuple, bytearray] = {}   # TCP flow -> HTTP request head being reassembled
         self.macs: dict[str, str] = {}            # first MAC seen sending from each IP
+        self.size = 0
+        # Kept across forget(), the `limit` most recent of each, so an address a
+        # device looked up in an earlier window is still not a direct contact.
+        # Recency is when the lookup happened, not when the address was last
+        # used: a lookup older than the last `limit` no longer covers it.
+        self.resolved = Recent(limit) if limit is not None else set()  # (device IP or MAC, address)
+        self.named = Recent(limit) if limit is not None else set()     # (device, dst) with an SNI/Host
+        self.hellos: OrderedDict[tuple, bytearray] = OrderedDict()  # TCP flow -> ClientHello so far
+        self.heads: OrderedDict[tuple, bytearray] = OrderedDict()   # TCP flow -> HTTP request head so far
+
+    def full(self) -> bool:
+        return self.limit is not None and self.size >= self.limit
+
+    def forget(self) -> None:
+        """Drop the evidence a check has used: lookups, names and unfinished
+        flows are kept."""
+        self.result, self.contacted, self.macs, self.size = {}, {}, {}, 0
+
+    def _add(self, found: set[str], value: str) -> None:
+        if value not in found:
+            found.add(value)
+            self.size += 1
 
     def _bucket(self, ip: str) -> dict:
         return self.result.setdefault(ip, {"dns": set(), "http": set(), "sni": set()})
+
+    @staticmethod
+    def _pending(flows: OrderedDict, flow: tuple) -> bytearray:
+        """The bytes gathered so far on an unfinished flow. Dropping the
+        oldest loses only that flow's name: its address then counts as a
+        direct contact unless the device looked it up, so nothing goes
+        unchecked."""
+        if flow not in flows:
+            if len(flows) >= _MAX_PENDING_FLOWS:
+                flows.popitem(last=False)
+            flows[flow] = bytearray()
+        return flows[flow]
 
     def feed(self, pkt) -> None:
         DNS, IP, TCP, UDP, IPv6, Ether, Raw = self._layers
@@ -121,8 +181,9 @@ class Extractor:
         else:
             return
 
-        if Ether in pkt:
-            self.macs.setdefault(src, pkt[Ether].src.lower())
+        if Ether in pkt and src not in self.macs:
+            self.macs[src] = pkt[Ether].src.lower()
+            self.size += 1
 
         if DNS in pkt:
             dns = pkt[DNS]
@@ -134,7 +195,7 @@ class Extractor:
                     qname = qname.decode("ascii", errors="replace")
                 qname = qname.rstrip(".").lower()
                 if not qname.endswith(_NOT_A_DESTINATION):
-                    self._bucket(src)["dns"].add(qname)
+                    self._add(self._bucket(src)["dns"], qname)
             elif dns.qr == 1:
                 # An answer counts for the device it was sent to, by IP and by
                 # MAC: a dual-stack device may ask over IPv6 and connect over IPv4.
@@ -151,15 +212,13 @@ class Extractor:
         if TCP in pkt:
             tcp = pkt[TCP]
             if tcp.flags & 0x02 and not tcp.flags & 0x10 and _is_public(dst):  # SYN, not SYN-ACK
-                self.contacted.setdefault(src, set()).add(dst)
+                self._add(self.contacted.setdefault(src, set()), dst)
             if Raw not in pkt:
                 return
             data = bytes(pkt[Raw])
             flow = (src, tcp.sport, dst, tcp.dport)
             if flow in self.hellos or data[:2] == b"\x16\x03":
-                if len(self.hellos) > _MAX_PENDING_FLOWS:
-                    self.hellos.clear()
-                buf = self.hellos.setdefault(flow, bytearray())
+                buf = self._pending(self.hellos, flow)
                 buf += data
                 need = 5 + int.from_bytes(buf[3:5], "big") if len(buf) >= 5 else _MAX_HELLO
                 if len(buf) >= need or len(buf) >= _MAX_HELLO:
@@ -167,23 +226,21 @@ class Extractor:
                     # out-of-order handling; enough for a ClientHello.
                     sni = parse_client_hello_sni(bytes(self.hellos.pop(flow)))
                     if sni:
-                        self._bucket(src)["sni"].add(sni)
+                        self._add(self._bucket(src)["sni"], sni)
                         self.named.add((src, dst))
                 return
             if flow in self.heads or data.startswith(
                     (b"GET ", b"POST ", b"HEAD ", b"PUT ", b"DELETE ", b"PATCH ", b"OPTIONS ")):
-                if len(self.heads) > _MAX_PENDING_FLOWS:
-                    self.heads.clear()
-                buf = self.heads.setdefault(flow, bytearray())
+                buf = self._pending(self.heads, flow)
                 buf += data
                 if b"\r\n\r\n" not in buf and len(buf) < _MAX_REQUEST_HEAD:
                     return  # the rest of the header is in the next segment
                 host = _parse_host_header(bytes(self.heads.pop(flow)))
                 if host:
-                    self._bucket(src)["http"].add(host.split(":")[0].lower())
+                    self._add(self._bucket(src)["http"], host.split(":")[0].lower())
                     self.named.add((src, dst))
         elif UDP in pkt and _is_public(dst) and pkt[UDP].dport not in (53, 67, 68, 123, 5353):
-            self.contacted.setdefault(src, set()).add(dst)
+            self._add(self.contacted.setdefault(src, set()), dst)
 
     def report(self) -> dict[str, dict]:
         return assemble(self.result, self.contacted, self.resolved, self.named, self.macs)
@@ -206,8 +263,8 @@ def extract_domains(pcap_path: str) -> dict[str, dict]:
     return extractor.report()
 
 
-def assemble(names: dict[str, dict], contacted: dict[str, set], resolved: set[tuple[str, str]],
-             named: set[tuple[str, str]], macs: dict[str, str]) -> dict[str, dict]:
+def assemble(names: dict[str, dict], contacted: dict[str, set], resolved: Container[tuple[str, str]],
+             named: Container[tuple[str, str]], macs: dict[str, str]) -> dict[str, dict]:
     """The per-device report every reader produces, pcap or Zeek.
 
     A device is anything that initiated something: a DNS query, a named

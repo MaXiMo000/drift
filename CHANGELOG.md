@@ -8,6 +8,7 @@
 - `--notify` alerts whenever a run does not pass, not only when a device fails.
 - `--notify` sends a summary only: the full per-device results, including bystander devices' domains, are no longer posted. The webhook URL's host is parsed, so `http://localhost.evil.example` is refused.
 - DNS answers count only for the device that received them (by IP, or by MAC in a capture), so one device's lookup no longer hides another device's hardcoded-IP contact. ECH is listed among the limits.
+- `drift watch` memory stays flat: each window's evidence is dropped once checked, a busy window is checked early, and what it keeps across windows is capped at the 50,000 most recent entries of each kind. Unfinished flows are dropped oldest-first past 1,024 instead of all at once. `tests/test_soak.py` checks the memory trend over 24,000 packets that never repeat.
 
 ## 0.4.1 - 2026-10-16
 
